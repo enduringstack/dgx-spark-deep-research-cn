@@ -9,13 +9,16 @@
 
 1. 第一编：如何正确理解 DGX Spark
 2. 硬件、系统架构与性能边界
-3. 软件栈、开发运维与工作流
-4. 生态、市场、竞品、合作伙伴与应用场景
-5. 第三方基准、性能争议与实测方法审计
-6. 部署、运维、安全与可靠性
-7. 典型场景蓝图与决策案例
-8. 计算方法、基准规范、术语与问答
-9. 全部参考来源与证据账本
+3. NVIDIA GPU 架构演进与代表规格
+4. GPU 内存、服务器机柜与端到端互连
+5. RDMA、InfiniBand、RoCE 与 NCCL
+6. 软件栈、开发运维与工作流
+7. 生态、市场、竞品、合作伙伴与应用场景
+8. 第三方基准、性能争议与实测方法审计
+9. 部署、运维、安全与可靠性
+10. 典型场景蓝图与决策案例
+11. 计算方法、基准规范、术语与问答
+12. 全部参考来源与证据账本
 
 
 ---
@@ -3109,6 +3112,1497 @@ YYYYMMDD-HHMM_<device-id>_<experiment-id>/
 8. 未参与测试的人能否凭移交资料识别、恢复和安全隔离系统？
 
 完成这些评审也不能把未执行实验变成已验证事实。它的价值在于让未知项显式化，让失败可复现，让通过具有清楚边界，并让后续操作者知道何时应继续、何时应回退、何时必须停止。
+
+
+---
+
+## NVIDIA GPU 架构演进：从 CUDA 可编程性到机柜级 AI 计算机
+
+> 快照日期：2026-08-04。本文讨论 CUDA 时代的代表性 NVIDIA 架构，重点是数据中心计算路径；消费级图形卡、车载 SoC 和嵌入式产品可能使用同名架构但拥有不同的单元、显存和互连。任何“第几代”的说法都必须先说明是在数 CUDA Core、Tensor Core、NVLink，还是产品平台。
+
+### 一、先建立正确的代际坐标系
+
+NVIDIA 在 2006 年推出 CUDA，此后 GPU 没有形成一条可用单个数字概括的演进线。至少有四个坐标系同时存在：微架构名称（Fermi、Kepler、Hopper 等）、具体芯片（GF100、GK110、GH100 等）、产品/板卡（K40、H100 SXM 等）和 Compute Capability（CC）。CC 描述 CUDA 可见的功能集合与指令能力，不是 CUDA Toolkit 的版本号；同一架构可有不同 CC，同一市场名称下也可能有不同芯片。CUDA 13.x 的官方矩阵仍把这些维度分开管理。[NP01][NP02][NP13]
+
+因此，正确的读法是：先确定**具体产品与形态**，再看其芯片和 CC，最后核对驱动、Toolkit、框架及内核是否仍支持。只说“这是 Ampere”不足以判断显存容量、NVLink、MIG、功耗或某个精度的吞吐；只说“CUDA 12”也无法推出 GPU 属于哪一代。[NP01][NP02]
+
+### 二、演进总览
+
+| 时代 | 代表数据中心芯片/产品 | CC 族 | 主要转折 | 系统尺度上的意义 |
+|---|---|---:|---|---|
+| CUDA 起点 | G80 / Tesla C870 | 1.x | 通用线程与 SIMT 编程成为产品能力 | GPU 从固定图形流水线走向通用并行协处理器 |
+| Fermi | GF100 / M20xx | 2.x | 统一 L2、ECC、改进双精度、并发内核 | 更接近可部署的科学计算处理器 |
+| Kepler | GK110 / K40 | 3.x | SMX、Hyper-Q、Dynamic Parallelism | CPU-GPU 协作开销下降，多工作队列利用率提高 |
+| Maxwell | GM10x/20x / M 系列 | 5.x | SMM 分区与能效重构 | 单瓦吞吐与部署密度成为核心设计变量 |
+| Pascal | GP100 / P100 | 6.0 | HBM2、NVLink 1、FP16、页迁移统一内存 | 多 GPU 与大数据集不再只依赖 PCIe 拷贝 |
+| Volta | GV100 / V100 | 7.0 | 第一代 Tensor Core、独立线程调度、NVLink 2 | 深度学习矩阵乘成为独立硬件快速路径 |
+| Turing | TU10x / T4、RTX | 7.5 | RT Core、推理 Tensor Core、INT/FP 并发 | 图形、光追和低功耗推理合流 |
+| Ampere | GA100 / A100 | 8.0 | TF32、稀疏、MIG、NVLink 3 | AI/HPC 精度体系与多租户隔离成熟 |
+| Ada | AD10x / L4、L40S | 8.9 | 图形/媒体/生成式 AI 强化 | 视觉、数字孪生、推理与视频成为独立分支 |
+| Hopper | GH100 / H100、H200 | 9.0 | FP8 Transformer Engine、TMA、DPX、Cluster、NVLink 4 | Transformer 与大规模集合通信共同优化 |
+| Blackwell | GB100/GB200、GB10、B200/B300 | 10.x/12.x，依产品 | 第二代 Transformer Engine、第五代 NVLink、机柜级 NVL72 | CPU、GPU、交换、网络、液冷一起协同设计 |
+| Rubin | Rubin GPU + Vera CPU 平台 | 尚按正式产品资料确认 | NVIDIA 已披露 NVLink 6、ConnectX-9、BlueField-4、Spectrum-6 | 路线图进一步从芯片代际转向完整 AI 工厂平台 |
+
+表中 CC 用于建立兼容性线索，不是购买清单。官方矩阵把 Maxwell、Pascal、Volta 等旧架构的最后支持工具链和驱动分支明确列出；长期运行环境必须把“代码可编译”“驱动可加载”“操作系统仍获安全更新”分别验收。[NP01]
+
+### 三、Fermi：把 GPU 做成可信的并行计算处理器
+
+Fermi 的重要性不在今日的绝对性能，而在它建立了后来数据中心 GPU 的许多基本形态：更完整的缓存层级、统一 L2、ECC、改进的双精度执行、并发内核和更成熟的上下文/调度。它让 GPU 更适合长时间科学计算，而不只是吞吐很高但系统语义有限的图形派生器件。[NP03]
+
+Fermi 仍处在“主机负责组织、GPU 负责批量内核”的典型加速器时代。PCIe 是主路径，显存是独立资源，应用需要认真管理传输与计算重叠。后续所有统一内存和高速互连的进步，都不应掩盖一个事实：数据局部性和批量化从这里开始就一直是 GPU 性能的核心。
+
+### 四、Kepler：提高并发入口，降低 CPU 调度摩擦
+
+Kepler GK110 的 SMX 扩大了并行执行资源，Hyper-Q 把多个 CPU 工作队列映射到 GPU 硬件连接，缓解单一工作队列造成的伪依赖；Dynamic Parallelism 允许 GPU 内核发起新的工作，减少必须回到 CPU 的控制往返。[NP04]
+
+这些能力不是“GPU 自己变成 CPU”，而是扩大了可在设备侧表达的并行控制范围。对 MPI、多流和不规则算法，Hyper-Q/动态并行可能减少空洞；若负载本身只有一条串行依赖链，它们不会自动创造并行度。
+
+### 五、Maxwell：把能效与可调度分区放到首位
+
+Maxwell 将大 SMX 重构为更清晰的 SMM 分区，使调度与执行资源匹配更直接，并以较低功耗取得更高的有效利用率。GM204 白皮书属于图形芯片口径，因此可用来解释 SMM 和缓存设计方向，但不能直接推导 Tesla M 系列每个产品的双精度、ECC 或显存规格。[NP05]
+
+这一代的长期影响是：GPU 架构的竞争不再只看“堆多少核心”，还看每瓦能完成多少真实工作、缓存和调度能否喂饱执行单元，以及系统是否能在机房功率约束内提高密度。
+
+### 六、Pascal：HBM2、NVLink 与统一内存页迁移汇合
+
+GP100 把 HBM2 带入旗舰计算 GPU，以更宽的封装内存接口提升带宽；第一代 NVLink 为 GPU-GPU 以及特定 CPU-GPU 组合提供高于当时 PCIe 的专用互连；硬件页故障与统一虚拟寻址进一步改善 Unified Memory 的可编程性。FP16 吞吐也开始对深度学习产生直接价值。[NP06]
+
+Pascal 的真正转折是“芯片—封装—互连—运行时”共同演进。HBM 解决近端带宽，NVLink 解决设备间带宽，页迁移改善地址空间易用性；三者并不互相替代。一个超出显存的托管分配仍可能发生迁移抖动，一个有 NVLink 的系统也不会凭空把多张卡的显存变成无代价的单一池。
+
+### 七、Volta：Tensor Core 改写 AI 的计算路径
+
+GV100 首次加入 Tensor Core，把小矩阵乘加作为独立高吞吐数据路径；独立线程调度改变 warp 内线程的推进与同步假设；第二代 NVLink 和更高 HBM2 带宽继续增强多 GPU 系统。[NP07]
+
+Tensor Core 并不是“CUDA Core 的另一个名字”。它执行受支持形状与精度的矩阵运算，能否利用取决于框架内核、维度、数据布局和精度策略。传统标量/向量代码不会仅因运行在 V100 上就获得 Tensor Core 峰值。独立线程调度也要求旧代码重新检查隐式 warp 同步假设。
+
+### 八、Turing：图形、光追和低功耗推理交汇
+
+Turing 加入 RT Core，并强化 Tensor Core 对 INT8/INT4 等推理路径的支持；整数与浮点指令并发有利于地址计算与数值运算重叠。T4 把这些能力放进 70W、单槽、PCIe 的数据中心板卡，展示了“推理密度和部署便利”与“训练峰值”不同的产品优化方向。[NP08][NP17]
+
+因此 Turing 不能只被视作 Volta 的后继训练卡。它是 NVIDIA 将同一代技术分叉到实时光追、视频、虚拟工作站和推理的典型案例，也提醒读者：架构名字无法替代产品定位。
+
+### 九、Ampere：TF32、稀疏与 MIG 形成数据中心平台
+
+GA100 的第三代 Tensor Core 引入 TF32 快速路径，使许多原本使用 FP32 接口的深度学习工作负载在框架允许时进入 Tensor Core；结构化稀疏可在满足特定模式和软件条件时提升吞吐；MIG 把 GPU 的计算与内存资源划分为隔离实例；第三代 NVLink/NVSwitch 继续扩大节点内带宽。[NP09][NP18][NP29]
+
+三个常见误读需要避免。第一，TF32 不是任意 FP32 代码无条件加速，数值行为和库开关必须验证。第二，“稀疏峰值”不能与另一产品的稠密峰值直接比较。第三，MIG 是硬件支持的资源隔离，但它不是把一张卡切成若干性能完全线性的小卡；实例规格、媒体引擎、P2P 和管理能力随 GPU 与驱动版本而异。[NP09][NP29]
+
+### 十、Ada：面向视觉、媒体与推理的旁支
+
+Ada Lovelace 与 Hopper 同期但不等价。L4、L40/L40S 等数据中心产品强调生成式 AI 推理、视频、渲染和 Omniverse 类工作负载，通常采用 GDDR 和 PCIe 形态；Hopper 则面向高端训练与 HPC，采用 HBM、SXM/NVL 和更强的规模化互连。二者不能用“哪一代更新”简单排序。[NP01][NP24]
+
+采购时应问的是：工作负载需要多少显存带宽、FP64、媒体编解码、光追、Tensor 精度和节点内互连，而不是只问 Ada 或 Hopper 谁更“高级”。
+
+### 十一、Hopper：围绕 Transformer 和异步数据搬运重构
+
+Hopper 的 Transformer Engine 在 FP8 与更高精度之间按软件策略协同工作；TMA（Tensor Memory Accelerator）加强全局内存与 shared memory 之间的异步多维搬运；Thread Block Cluster 提供跨 block 的更紧密协作；DPX 面向动态规划；第四代 NVLink 提升节点内/交换域通信。[NP10]
+
+H100 到 H200 说明“同一架构也能通过内存系统形成显著产品差异”。H200 的核心卖点是 141GB HBM3e 与更高内存带宽，适合容量和带宽受限的生成式 AI/HPC；这不等于它在所有计算受限内核上都按显存带宽比例变快。[NP19][NP20]
+
+Hopper 还把计算与通信的重叠推到更重要的位置。一个大模型训练步往往同时受矩阵乘、HBM 读写、NVLink 集合通信和跨节点 fabric 约束；只优化其中一层，瓶颈会转移到下一层。
+
+### 十二、Blackwell：从 GPU 板卡转向机柜级共同设计
+
+Blackwell 家族加入第二代 Transformer Engine、第五代 NVLink，并强化 RAS 与机密计算。具体精度（如 FP4/NVFP4）、显存容量、带宽和互连必须按 B200、B300、GB200、GB300 或 GB10 分别核验，不能把数据中心 B200 的参数套到 DGX Spark 的 GB10。[NP11][NP21][NP22][NP23]
+
+GB200/GB300 NVL72 把 72 个 Blackwell GPU、36 个 Grace CPU、18 个计算托盘和 9 个 NVLink 交换托盘组织为机柜级 NVLink 域。此时“GPU 架构”的性能边界已包含无源铜缆背板、交换 ASIC、ConnectX/BlueField、供电、液冷、固件和集群软件。单个 GPU 的峰值只是系统的一项输入。[NP39][NP41]
+
+Blackwell 的另一条分支是 GB10：它在小型系统中组合 Grace CPU、Blackwell GPU 与 128GB 一致性统一 LPDDR5x 内存，目标是个人 AI 开发与模型实验。它和 NVL72 共享家族技术名称，但内存、功耗、网络、封装与部署目标完全不同。[NP23]
+
+### 十三、Rubin：只写已经披露的平台，不替路线图补参数
+
+截至 2026-08-04，NVIDIA 已将 Rubin 描述为由 Vera CPU、Rubin GPU、NVLink 6 Switch、ConnectX-9、BlueField-4 与 Spectrum-6 协同组成的平台，并在公告中给出合作伙伴与计划时间表。[NP12]
+
+这类材料的正确用法是记录“厂商披露的组成与计划”，而不是提前填入未正式发布的 SM 数、缓存、HBM 容量、TDP 或实测性能。新闻稿中的倍数属于 NVIDIA 自有工作负载和比较口径，不能替代产品数据表与第三方复测。待正式产品文档发布时，应逐项更新而不是整段继承路线图描述。
+
+### 十四、贯穿所有代际的六条演进主线
+
+#### 14.1 计算：从通用 SIMT 到专用矩阵数据路径
+
+CUDA Core 持续承担通用标量/向量计算；Tensor Core 把受支持的矩阵乘加变成专用高吞吐路径；RT Core、DPX 等则服务更特定的算法。峰值增长越来越依赖“应用能否映射到专用路径”，而非所有代码等比例加速。[NP07][NP08][NP10][NP11]
+
+#### 14.2 精度：从 FP32/FP64 到混合精度与微缩放
+
+FP16、TF32、BF16、FP8、FP4/NVFP4 的演进让吞吐、容量和通信字节数一起下降，但数值稳定性越来越依赖框架、缩放策略、累计精度和校准。规格表必须同时标注稠密/稀疏、输入/累计精度，不能只摘最高数字。[NP09][NP10][NP11]
+
+#### 14.3 内存：带宽、容量、一致性是三个问题
+
+HBM 提供高近端带宽，GDDR 提供不同成本/容量/板卡权衡，LPDDR 可服务高能效一致性 SoC。Unified Memory 是软件/虚拟内存语义；Grace Hopper 或 GB10 的一致性物理内存路径是硬件系统属性。三者不可互换。[NP25][NP27][NP28][NP23]
+
+#### 14.4 互连：PCIe 仍是基础，NVLink 负责高带宽邻域
+
+PCIe 承担枚举、控制和广泛 I/O 兼容；NVLink/NVSwitch 为支持产品提供更高带宽 GPU 邻域；跨机柜则依赖 InfiniBand 或 Ethernet/RoCE。NVLink 并未淘汰 PCIe，RDMA 也不等于 NVLink。[NP30][NP35][NP39]
+
+#### 14.5 隔离与可靠性：从单任务设备到多租户基础设施
+
+ECC、页保留、MIG、DCGM、交换 fabric 管理与 NCCL RAS 共同把 GPU 从单机加速卡推向可观测、可隔离、可恢复的集群资源。每层只覆盖自己的故障域：ECC 不能发现网络拥塞，NCCL RAS 也不能替代 GPU 硬件诊断。[NP29][NP45][NP59]
+
+#### 14.6 设计单位：从芯片到整个平台
+
+早期比较常以晶体管、核心和 FLOPS 为中心；现代训练系统必须同时预算 HBM、NVLink 域、NIC 比例、交换拓扑、功率、冷却和软件并行策略。Blackwell/Rubin 的平台化表述正是这一变化的结果。[NP39][NP41][NP12]
+
+### 十五、迁移与采购检查表
+
+1. 记录具体 SKU、板卡形态、显存容量、固件和 Compute Capability，不以架构名称代替资产清单。
+2. 对照官方矩阵验证驱动、CUDA Toolkit、框架 wheel/container 和操作系统的共同支持区间。[NP01]
+3. 分别测稠密与稀疏、目标精度与累计精度；不把营销页最高 Tensor 数字当通用 FLOPS。
+4. 用真实模型测容量、HBM 带宽、计算、节点内集合通信和跨节点网络，识别主瓶颈。
+5. 验证 CUDA 扩展是否为目标 CC 编译了原生代码；仅有 PTX 回退时记录首次 JIT 和性能差异。[NP02]
+6. 对依赖 warp 隐式同步、原子顺序、页迁移或 P2P 的旧代码做专门回归。
+7. 把机柜功率、液冷、网络端口、线缆、交换机与运维软件列入 GPU 代际迁移预算。
+8. 对路线图产品保留“待正式数据表确认”字段，不在容量规划中使用未披露参数。
+
+### 十六、一句话结论
+
+NVIDIA GPU 的核心演进不是简单的“核心越来越多”，而是把可编程计算、专用矩阵单元、内存层级、芯片间一致性、GPU fabric、RDMA 网络和集群软件逐代合并为更大的计算单元；到 NVL72 时代，这个单元已经从一张板卡扩展到一整柜，而兼容性与性能仍必须回到具体 SKU、数据路径和软件版本逐层验证。
+
+
+---
+
+## NVIDIA GPU 代表规格参考：如何比较而不混淆 SKU、形态与精度
+
+> 快照日期：2026-08-04。本文不是全产品目录，而是帮助读者建立跨代比较方法。表中容量、带宽与功耗均以所列**具体产品形态**为准；同名 GPU 的 PCIe、SXM、NVL、OEM 被动散热板卡和整机版本可能不同。采购必须回到当期数据表、OEM 兼容清单与锁定的料号。
+
+### 一、规格表为什么经常“看起来对、实际错”
+
+GPU 对比最常见的错误，是从不同页面摘取各自最大的数字，再拼成一张并不存在的“超级 SKU”。例如把 H100 SXM 的 NVLink、H100 NVL 的显存和 H100 PCIe 的功耗写在同一行；把稀疏 FP8 与稠密 BF16 直接相除；把 HBM 总带宽当成应用保证带宽；或把整柜 72 GPU 的总量写成单 GPU 参数。[NP19][NP39]
+
+一条可审计规格记录至少应包含：产品全名、芯片/架构、形态、显存容量与类型、带宽、板卡/模组功耗、主机接口、GPU 高速互连、Compute Capability、数值精度口径、是否使用稀疏以及资料日期。缺一个维度，就不宜进行精确的性价比或容量推导。
+
+### 二、代表产品代际表
+
+下表采用官方资料中的常见公开配置，目标是建立数量级和设计方向，不替代具体采购数据表。[NP14][NP15][NP16][NP17][NP18][NP19][NP20][NP21][NP22][NP23]
+
+| 代表产品 | 架构 / CC | 常见形态 | 代表显存配置 | 公开带宽量级 | 典型功耗口径 | 高速互连重点 | 主要定位 |
+|---|---|---|---|---:|---:|---|---|
+| Tesla K40 | Kepler / 3.5 | PCIe 双槽主动/被动 | 12GB GDDR5 | 288GB/s | 235W | PCIe Gen3 | 双精度/HPC、CUDA 早期数据中心 |
+| Tesla P100 | Pascal / 6.0 | PCIe、SXM2 | 12/16GB HBM2 | 约 549–732GB/s，依 SKU | 250–300W | SXM2 上 NVLink 1 | HPC 与混合精度训练 |
+| Tesla V100 | Volta / 7.0 | PCIe、SXM2/SXM3 | 16/32GB HBM2 | 约 900GB/s 级 | 250–350W，依形态 | NVLink 2 | Tensor Core 训练/HPC |
+| NVIDIA T4 | Turing / 7.5 | PCIe 半高半长单槽 | 16GB GDDR6 | 320GB/s | 70W | PCIe Gen3 | 高密度推理、视频、虚拟化 |
+| NVIDIA A100 | Ampere / 8.0 | PCIe、SXM4 | 40GB HBM2 或 80GB HBM2e | 约 1.6–2.0TB/s | 250–400W，依形态 | NVLink 3、MIG | 训练、HPC、多租户 |
+| NVIDIA H100 | Hopper / 9.0 | PCIe、SXM5、NVL | 80GB HBM3 或 94GB HBM3，依 SKU | 约 2–3.9TB/s，依形态 | 约 310–700W，依形态 | NVLink 4、MIG | 大模型训练、HPC、推理 |
+| NVIDIA H200 | Hopper / 9.0 | SXM/HGX/DGX | 141GB HBM3e | 4.8TB/s | 以系统/SXM 数据表为准 | NVLink 4 | 容量/带宽受限的 LLM 与 HPC |
+| NVIDIA B200 | Blackwell 数据中心 | HGX/DGX 模组 | 180GB HBM3e 级 | 8TB/s 级 | 高功率液冷/风冷系统口径不同 | NVLink 5 | 旗舰训练与推理 |
+| NVIDIA B300 | Blackwell Ultra | NVL/HGX/DGX | 288GB HBM3e 级 | 以当期数据表为准 | 以平台配置为准 | NVLink 5、NVL72 | 更大模型推理、训练、agentic AI |
+| NVIDIA GB10 | Grace Blackwell | SoC 小型系统 | 128GB 一致性统一 LPDDR5x，由 CPU/GPU 共享 | 273GB/s | 140W SoC TDP；整机 240W 电源 | NVLink-C2C、PCIe Gen5、ConnectX-7 | 个人 AI 开发、原型与小型集群 |
+
+“带宽量级”有意保留范围：P100/V100/A100/H100 的不同板卡、显存容量和更新版本确有差异。若做性能模型，应把表中范围替换为资产对应数据表的精确值。[NP15][NP16][NP18][NP19]
+
+### 三、形态不是包装细节，而是性能边界
+
+#### 3.1 PCIe 板卡
+
+PCIe GPU 兼容广泛的服务器平台，通常由主机 PCIe fabric 枚举，适合推理、虚拟化、通用加速和无法采用专用底板的系统。其 GPU-GPU P2P 能力受 CPU socket、Root Complex、PCIe switch、ACS/IOMMU 与主板固件影响。板卡可主动或被动散热，功耗上限也常低于同代 SXM 模组。[NP35][NP37]
+
+#### 3.2 SXM + HGX 基板
+
+SXM 是高功率 GPU 模组形态，HGX 基板把多 GPU、NVSwitch、CPU PCIe 连接和电源/散热接口组织为 OEM 服务器基础。它更适合训练/HPC，但“SXM”本身不等于完整服务器：CPU、NIC、存储、BMC、风道和电源仍由 DGX 或 OEM 系统定义。
+
+#### 3.3 NVL 与 Grace Blackwell 计算托盘
+
+H100 NVL 是成对/特定形态产品名；GB200/GB300 NVL72 则是机柜级命名。NVL72 的一个计算托盘含 2 个 Grace CPU 和 4 个 Blackwell GPU，18 个托盘通过 9 个交换托盘形成 72 GPU NVLink 域。不要因为都含“NVL”就把它们视作同一种物理单元。[NP39]
+
+#### 3.4 一致性 SoC
+
+GB10 采用 CPU/GPU 共享的一致性统一内存，不具有 B200/B300 的 HBM 带宽或 NVL72 互连规模。它以更小功耗和桌面体积换取开发便利及较大共享容量，适合模型原型而非替代数据中心训练机柜。[NP23]
+
+### 四、内存规格的五个独立维度
+
+| 维度 | 它回答的问题 | 不能推出什么 |
+|---|---|---|
+| 容量 | 参数、KV cache、激活和工作区是否放得下 | 不能推出速度 |
+| 类型 | GDDR、HBM、LPDDR 的封装/能效/接口方向 | 不能仅凭类型推出实际带宽 |
+| 标称带宽 | 控制器与存储器的理论传输上限 | 不能等同内核有效带宽 |
+| 一致性 | CPU/GPU 是否能以硬件一致方式访问 | 不能等同零延迟或零拷贝 |
+| 隔离/分区 | MIG 等是否提供独立容量与 QoS 边界 | 不能保证任意切分或线性性能 |
+
+HBM 的优势主要是宽接口与高带宽，代价包括先进封装复杂度和产品成本；GDDR 适合 PCIe 板卡的容量/成本/生态权衡；LPDDR 强调能效并可与 SoC 一致性设计结合。数据类型必须与实际产品结合理解。[NP18][NP20][NP23][NP25]
+
+### 五、计算规格必须带上“语法”
+
+一个 Tensor 吞吐数字的完整语法是：`产品 + 形态 + 输入精度 + 累计精度 + dense/sparse + boost/额定条件`。省略任何一项都可能制造 2 倍或更大的假差异。
+
+#### 5.1 FP64
+
+FP64 是许多科学模拟的关键，但不同产品对 FP64 的硬件比例差异很大。T4/L4 等推理产品即便更新，也不必然胜过老一代 HPC GPU。采购前应使用目标求解器和库验证，而非只看 Tensor AI 峰值。[NP16][NP17][NP24]
+
+#### 5.2 TF32、BF16、FP16
+
+TF32 在 Ampere 上为许多 FP32 深度学习入口提供 Tensor Core 快速路径；BF16 保留 FP32 的指数范围；FP16 有更窄的指数范围。训练稳定性取决于损失缩放、累计精度、归一化和框架内核，不是硬件峰值能单独回答的问题。[NP09]
+
+#### 5.3 FP8 与 FP4/NVFP4
+
+Hopper Transformer Engine 引入 FP8 混合精度协同，Blackwell 进一步强化低精度与微缩放。越低的位宽越依赖缩放粒度、校准、异常值处理和受支持算子。模型文件标为 4-bit，不代表整个执行图都以 FP4 Tensor Core 运算，也不代表中间激活、KV cache 和累计都是 4 位。[NP10][NP11]
+
+#### 5.4 稀疏峰值
+
+结构化稀疏峰值假定权重满足特定非零模式且软件路径启用。若模型未经剪枝、精度损失不可接受或算子不支持，就应使用 dense 数字。跨代对比必须把 dense 对 dense、sparse 对 sparse。[NP09][NP11]
+
+### 六、互连规格的正确拆分
+
+| 层 | 常见指标 | 范围 | 典型用途 |
+|---|---|---|---|
+| GPU 内 HBM/GDDR/LPDDR | GB/s 或 TB/s | 单 GPU/SoC 内存控制器 | 内核读写、KV cache、参数 |
+| NVLink-C2C | 双向带宽、一致性 | 同封装/同超级芯片 CPU-GPU | Grace 与 Hopper/Blackwell 协同 |
+| NVLink | 每 GPU 双向带宽 | 同节点或机柜 L1 域 | GPU P2P、集合通信、远端 load/store |
+| PCIe | 代际 × lanes、单/双向 | 主机 I/O fabric | 枚举、DMA、NIC/NVMe/GPU 连接 |
+| NIC/HCA | 端口 Gb/s、消息率、延迟 | 跨节点/跨机柜 | RDMA、存储、集合通信 |
+| 交换 fabric | 阻塞比、双平面、总带宽 | 机柜或集群 | 全局训练流量 |
+
+这些数字不能直接相加。PCIe x16 的链路速率、NIC 的线速、NVLink 的 GPU 双向聚合带宽和应用 AllReduce 的 `busbw` 属于不同口径。性能模型必须沿一条实际数据路径取其最窄环节。[NP30][NP33][NP35][NP60]
+
+### 七、代表性产品如何选，而不是简单排榜
+
+#### 7.1 K40/P100/V100：遗留 HPC 环境
+
+这些产品仍可能存在于科研集群。关键不是继续比较发布时峰值，而是确认驱动安全维护、CUDA/框架最后支持版本、替换件与功耗效率。P100/V100 的 HBM/NVLink 仍可能胜任固定应用，但新框架二进制和现代低精度内核未必继续覆盖旧 CC。[NP01][NP14][NP15][NP16]
+
+#### 7.2 T4：低功耗部署密度
+
+T4 的价值在 70W、单槽、GDDR6、Tensor 推理与媒体能力，适合大量既有 PCIe 服务器。它不是以训练显存容量或 NVLink 规模取胜。与新卡对比时，应加入服务器可容纳卡数、风道、转码会话、许可证和总体能耗。[NP17]
+
+#### 7.3 A100：成熟的通用训练与 MIG 平台
+
+A100 覆盖 40/80GB、PCIe/SXM 和 MIG，是大量现有集群的基准代际。升级决策要区分应用是被显存容量、HBM 带宽、Tensor 计算还是跨卡通信限制；若主要受数据加载或 CPU 限制，更换 GPU 的收益会远低于峰值比例。[NP18][NP29]
+
+#### 7.4 H100/H200：同一计算架构下的容量选择
+
+H100 强调 Hopper 计算与互连，H200 通过 141GB HBM3e 和 4.8TB/s 级带宽改善大模型与内存密集负载。若模型在 H100 上已是纯计算受限且容量宽裕，H200 的优势未必等于带宽差；若频繁张量并行或 KV cache 受限，容量提升可能改变并行策略本身。[NP19][NP20]
+
+#### 7.5 B200/B300 与 NVL72：采购单位变成系统
+
+Blackwell 数据中心产品的比较对象不应只有 GPU 单价，还包括 NVLink 域、计算网 NIC、机柜功率、液冷 CDU、交换端口、控制平面和可维护性。B300 在 NVL72 中采用每 GPU 更大 HBM，整柜 GPU 内存与网络配置需从机柜参考架构读取，而不是乘一张独立板卡的假定规格。[NP39][NP41]
+
+#### 7.6 GB10/DGX Spark：共享容量优先的小型开发系统
+
+GB10 的 128GB 是 CPU/GPU 共享容量，并非 128GB HBM；273GB/s 也远低于 H100/H200/B200 的 HBM 带宽。它可容纳较大模型原型、减少显式主机/设备复制，但在持续训练吞吐、扩展互连和机房级可靠性上属于不同产品类。[NP23]
+
+### 八、从规格推导容量时的最小模型
+
+#### 8.1 权重下界
+
+理想权重字节约为：
+
+`参数量 × 每参数位数 ÷ 8`
+
+但实际还要加量化尺度/零点、embedding/lm_head 特殊精度、对齐、运行时反量化工作区和模型分片元数据。一个“70B × 4-bit ≈ 35GB”的计算只是理论下界，不是启动保证。
+
+#### 8.2 推理内存
+
+推理总内存至少包括权重、KV cache、激活、CUDA graph、库工作区、通信缓冲区和碎片。KV cache 随批量、上下文、层数、KV head、head dimension 与数据类型增长；采用 GQA/MQA、量化 KV 或分页缓存会改变公式。
+
+#### 8.3 训练内存
+
+训练还要加入梯度、优化器状态、master weights、激活与重计算开销。ZeRO/FSDP/张量并行改变每 GPU 分布，但引入集合通信和可能的参数 all-gather。显存“刚好能放下”往往不是可运营配置，应留出峰值和碎片余量。
+
+#### 8.4 带宽上界
+
+理论内存时间下界可粗略写为：
+
+`必须搬运的字节数 ÷ 标称带宽`
+
+真实时间还受访问合并、缓存命中、bank conflict、并发、ECC、功耗和内核调度影响。用 CUDA 样例或 Nsight 测得的有效带宽替换标称值，模型才有预测意义。[NP26]
+
+### 九、采购与验收模板
+
+| 字段 | 采购前填写 | 到货后验证 |
+|---|---|---|
+| 完整 SKU/料号 | 架构、芯片、形态、容量 | `nvidia-smi -q`、铭牌、BMC/Redfish |
+| GPU 数量与拓扑 | CPU socket、PCIe switch、NVLink/NVSwitch | `nvidia-smi topo -m`、P2P 矩阵 [NP38] |
+| 显存 | 类型、容量、ECC、MIG | 分配压力、ECC/row remap、MIG 配置 |
+| 计算精度 | dense/sparse、输入/累计精度 | GEMM 与真实模型，不只峰值 |
+| 功耗/散热 | 板卡、系统、机柜与冗余口径 | 峰值功率、温度、降频、风扇/液冷告警 |
+| 主机接口 | PCIe 代际、lane、NUMA | 实际链宽/速率、CPU 绑核、DMA 带宽 |
+| 网络 | HCA/NIC 型号、端口、fabric、线缆 | RDMA 读写、NCCL、多并发、错误计数 |
+| 软件支持 | 驱动、CUDA、框架、容器 | 固定镜像、扩展编译、回滚流程 |
+| 可靠性 | 保修、备件、诊断、遥测 | DCGM、BMC、fabric 管理和故障演练 [NP45] |
+
+### 十、对比表的审计规则
+
+1. 每一行只能描述一个明确形态；不同形态拆行。
+2. 容量与带宽必须来自同一 SKU。
+3. 功耗标注是 TDP、TBP、模组上限、系统典型值还是机柜最大值。
+4. 计算数字标明 dense/sparse 与精度，不混用 boost 和额定。
+5. NVLink 写每 GPU 还是整域、单向还是双向、有效还是聚合。
+6. NIC 的 Gbit/s 与内存的 GB/s 先统一单位，并扣除编码/协议开销后再建模。
+7. 厂商相对性能必须记录模型、batch、精度、软件版本和基线。
+8. 对未来产品只引用正式公开字段，未披露项写“未公布”。
+9. 价格必须绑定地区、日期、服务与整机配置，不能用裸卡街价代替数据中心 TCO。
+10. 最终结论用真实应用复测；规格只用于排除不可能方案和解释瓶颈。
+
+### 十一、结论
+
+跨代规格比较的正确单位不是一个最大的 FLOPS 数，而是一条完整记录：特定 SKU 在特定形态下，以特定精度、显存、互连、功耗和软件支持运行目标工作负载。只要把这些限定词保留，K40、T4、A100、H200、B300 和 GB10 就不再是一条虚假的线性排行榜，而是面向不同系统约束的设计选择。
+
+
+---
+
+## NVIDIA GPU 内存系统：从寄存器、HBM 到一致性统一内存
+
+> 本文把“内存”拆为编程可见空间、片上层级、封装显存、虚拟内存、一致性与多 GPU 远端访问。核心原则：**同一地址空间不等于同一物理介质，一致性不等于相同延迟，能访问不等于适合频繁访问。**
+
+### 一、先区分六种经常混用的“统一”
+
+| 术语 | 实际含义 | 是否自动消除搬运 | 典型例子 |
+|---|---|---|---|
+| Unified Virtual Addressing（UVA） | CPU/GPU 指针处在统一虚拟地址视图 | 否 | CUDA 64 位进程中的主机与设备指针 |
+| Unified Memory / managed memory | 运行时和驱动管理可由 CPU/GPU 访问的分配与页放置 | 否，可能迁移或远端访问 | `cudaMallocManaged` [NP27] |
+| 物理共享内存 | CPU/GPU 访问同一组 DRAM | 可减少显式副本，但仍有缓存/带宽成本 | GB10 的 128GB LPDDR5x [NP23] |
+| 硬件一致性 | 互连维护参与者的缓存/内存一致视图 | 不消除延迟和争用 | Grace Hopper NVLink-C2C [NP28][NP31] |
+| P2P 可访问 | 一个 GPU 能直接访问另一个 GPU 显存 | 只绕过主机 staging | NVLink 或受支持 PCIe P2P [NP37] |
+| 逻辑内存池 | 软件把分片张量/对象呈现为统一资源 | 仍有远端通信 | 张量并行、参数分片、分布式 KV cache |
+
+把这些概念分开，才能解释为什么“总共有 8×80GB”不代表单个未修改 CUDA 分配可以获得 640GB，也能解释为什么共享 128GB 的 GB10 容量较大，却没有 HBM GPU 的 TB/s 级近端带宽。
+
+### 二、CUDA 编程模型中的内存空间
+
+CUDA 将寄存器、local、shared、global、constant、texture 等空间赋予不同作用域、寿命、缓存路径和访问规则。[NP25]
+
+#### 2.1 寄存器
+
+寄存器是每线程的最快状态存储，数量有限。寄存器使用过多会降低可同时驻留的 warp/block 数；编译器无法保留的值可能 spill 到 local memory。所谓 local 是线程私有的地址语义，物理上通常位于设备内存并经过缓存，不是“每线程片上 SRAM”。[NP25]
+
+优化时不能只追求最少寄存器。强行降低寄存器上限可能增加 spill，使 HBM 流量反而上升。应结合 occupancy、指令依赖、实际延迟隐藏和 profiler 的 local load/store 指标判断。
+
+#### 2.2 Shared memory 与 L1
+
+Shared memory 是一个 thread block 内显式管理的片上空间，适合数据复用、tile、归约与线程协作。现代架构常让 L1/shared 使用同一片物理资源并支持容量划分，但二者语义不同。bank conflict、对齐和同步决定它能否接近高带宽。[NP25][NP26]
+
+使用 shared memory 的价值不是“它比 global 快”这一句，而是把会重复读取的 global 数据只加载一次，再由 block 内线程复用。若没有复用，额外搬运和同步可能得不偿失。
+
+#### 2.3 L2 与 global memory
+
+Global memory 是所有线程可见的设备地址空间，通常落在 HBM/GDDR/LPDDR；L2 是跨 SM 的共享缓存，也是原子、P2P 与内存一致性路径的重要汇合点。访问性能由合并程度、缓存命中、分区分布、读写比和并发共同决定。[NP25][NP26]
+
+标称显存带宽是控制器总上限。一个内核的有效带宽应以实际读写字节除以时间估算，并结合 profiler 检查请求合并、缓存命中和吞吐利用。ECC、地址模式和功耗状态都会造成差异。
+
+#### 2.4 Constant 与 texture/read-only 路径
+
+Constant memory 对 warp 内广播式访问有利；线程读取不同地址时可能串行化。Texture/read-only 路径提供特定缓存局部性、寻址与采样功能。现代编译器和统一缓存让边界比早期架构更灵活，但语义与访问模式仍决定收益。[NP25]
+
+### 三、HBM、GDDR 与 LPDDR 的系统权衡
+
+#### 3.1 HBM
+
+HBM 通过先进封装和宽接口提供高带宽，常见于 P100/V100/A100/H100/H200/B200/B300 等高端计算产品。它适合高算术吞吐需要持续供数的训练与 HPC，但容量、成本、封装和散热共同限制系统设计。[NP15][NP16][NP18][NP19][NP20]
+
+HBM2、HBM2e、HBM3、HBM3e 是存储器代际，不足以单独确定产品带宽。堆栈数量、总线、速率、控制器和 SKU 屏蔽都会改变结果。对比时应使用具体 GPU 数据表，而不是给内存代际贴一个固定数字。
+
+#### 3.2 GDDR
+
+GDDR 适合标准 PCIe 板卡与广泛服务器生态。T4 的 16GB GDDR6/320GB/s/70W 是一个典型的推理密度组合；某些视觉和推理卡会用更大 GDDR 容量换取成本、板卡设计和媒体能力优势。[NP17][NP24]
+
+GDDR 产品不等于低端，HBM 产品也不自动适合所有任务。视频转码、渲染和中等规模推理可能受媒体引擎、容量或功耗限制，而非纯 HBM 带宽。
+
+#### 3.3 LPDDR 与一致性 SoC
+
+DGX Spark 的 GB10 使用 128GB coherent unified LPDDR5x，CPU 与 GPU 动态共享，不设传统离散 GPU 固定 framebuffer carve-out，官方带宽为 273GB/s。[NP23]
+
+它的主要收益是容量灵活和编程/数据准备便利：CPU 可在同一一致性内存系统上处理数据，GPU 直接访问；代价是 CPU 与 GPU 争用同一带宽，且绝对带宽低于数据中心 HBM。集成 GPU/SoC 的缓存一致性、I/O 一致性和内存类型仍取决于具体平台，不能把一种 Tegra/Grace/GB10 的规则无条件套给另一种系统。[NP32] 大模型“能装入”与“达到高 tokens/s”必须分别验证。
+
+### 四、虚拟内存、页迁移与超额订阅
+
+Managed memory 让分配可被 CPU/GPU 访问。离散 GPU 系统可能在首次访问时产生页故障并迁移页面，也可使用预取和访问建议改善放置；在支持并发访问的系统中，也可能出现远端访问或超额订阅。[NP27]
+
+#### 4.1 页迁移为什么会抖动
+
+若 CPU 与 GPU 轮流写同一批页面，页面可能来回迁移；随机访问会放大故障与小粒度迁移；工作集超过显存时，驱逐和回迁可能形成 thrashing。统一内存解决的是可编程性与可访问性，不违反带宽和容量物理规律。
+
+#### 4.2 可操作优化
+
+1. 在阶段边界使用 `cudaMemPrefetchAsync` 把已知工作集放到下一执行者附近。
+2. 用访问建议表达 read-mostly、preferred location 或 accessed-by 意图，但以 profiler 验证。
+3. 避免 CPU/GPU 高频写同一 cache line/page。
+4. 对规则大批量传输，显式异步 copy 可能更可预测。
+5. 将内存峰值、页故障、迁移字节和内核 stall 一起记录，而非只看是否 OOM。[NP27]
+
+### 五、Grace Hopper/Blackwell 的一致性内存
+
+Grace Hopper Superchip 通过 NVLink-C2C 连接 Grace CPU 与 Hopper GPU，提供高带宽一致性路径。GPU 可访问 CPU LPDDR，CPU 也可访问 GPU HBM；统一地址与一致性降低显式数据编排负担。[NP28][NP31]
+
+但 HBM 与 LPDDR 仍是不同物理层级。Hopper 对本地 HBM 的带宽/延迟与通过 C2C 访问 Grace 内存不同。合理的软件会把高复用、带宽敏感数据放在 HBM，把更大或 CPU 主导的数据放在 LPDDR，并利用硬件一致性简化共享，而不是假设所有字节等价。
+
+GB10 也是 CPU/GPU 一致性系统，但具体内存控制器、带宽、功耗和产品目标与 Grace Hopper 不同。不能因两者都称“coherent unified memory”就互换性能模型。[NP23][NP28]
+
+### 六、多 GPU：NVLink 能访问远端，不等于免费内存池
+
+#### 6.1 PCIe/NVLink P2P
+
+CUDA 可查询设备对是否支持 peer access，并显式启用。数据可通过 P2P copy 或远端 load/store 传输；实际路径可能是 NVLink，也可能是主板允许的 PCIe P2P。[NP37]
+
+远端访问通常慢于本地 HBM，且会占用互连和远端内存控制器。算法应尽量做大粒度通信、重叠传输与计算、保持参数/激活局部性，而不是把远端指针当本地指针密集随机访问。
+
+#### 6.2 NVSwitch 域
+
+NVSwitch 为多 GPU 提供交换连接，让 NCCL 和 P2P 不必局限于直连环。GB200/GB300 NVL72 通过 9 个交换托盘把 72 GPU 组织成机柜级 NVLink 域。[NP39][NP41]
+
+这仍然不意味着一个传统 `cudaMalloc` 自动跨 72 GPU 分配。软件需要显式分片、对称内存、NVSHMEM、分布式框架或特定统一内存能力来组织远端资源。故障和性能也必须区分本地 HBM、NVLink 交换路径与跨机柜 NIC 路径。
+
+#### 6.3 张量并行与容量
+
+张量并行把权重/激活分片到多个 GPU，能突破单 GPU 容量，但每层可能产生 AllReduce/AllGather/ReduceScatter。流水线并行减少部分高频集合通信，却引入 stage 气泡和负载平衡问题；专家并行会引入 all-to-all。所谓“聚合显存”总是伴随一种通信图。
+
+### 七、MIG：把内存带宽与计算故障域一起切分
+
+MIG 在支持的 GPU 上把 SM、显存分区、L2/cache 路径等资源组织为隔离实例，帮助多租户获得更可预测的容量和故障边界。[NP29]
+
+使用 MIG 前需核对：GPU 型号与固件是否支持、允许的 profile 组合、实例间 P2P/媒体能力、重配置是否需要停机、容器调度如何表达 profile、DCGM 指标按物理 GPU 还是实例采集。MIG 不是软件任意百分比分割，也不是所有 workload 的最佳利用方式。
+
+### 八、DMA、BAR1 与 GPUDirect
+
+离散 GPU 显存可通过 PCIe BAR 映射窗口暴露给 CPU 或第三方设备。GPUDirect RDMA 允许支持的 NIC/HCA DMA 到 GPU 显存，减少经主机 bounce buffer 的一次或多次复制；GPUDirect Storage 让兼容存储路径更直接地与 GPU 缓冲交互。[NP35][NP36]
+
+“零拷贝”是容易误导的简称。数据仍由 DMA 引擎在链路上传输，内存仍需注册/钉住，GPU 与 NIC 必须满足同步和可见性规则，拓扑/IOMMU/ACS 会影响路径。正确表述是“避免不必要的 CPU staging 和复制”。[NP35]
+
+#### 8.1 内存注册缓存
+
+RDMA 需要把内存注册给设备。注册/取消本身昂贵，生产通信库通常缓存注册结果。缓存必须处理虚拟地址复用、释放回调和安全边界；盲目长期 pin 大量内存会挤压系统可用内存。[NP46]
+
+#### 8.2 同步语义
+
+GPU kernel、CUDA copy 和第三方设备 DMA 对同一显存的可见性必须通过受支持 API/同步点建立。CPU 看见某个操作提交，不代表 NIC 写入已经对后续 GPU kernel 可见。竞态可能表现为偶发数据错误，而不只是性能下降。[NP35]
+
+### 九、容量与带宽模型
+
+#### 9.1 容量预算
+
+`可用容量 = 标称容量 - 驱动/显示保留 - 常驻上下文 - 框架池 - 通信缓冲 - 安全余量`
+
+训练再加入权重、梯度、优化器、激活和临时工作区；推理加入权重、KV cache、激活、CUDA graph 和批处理暂存。框架内存池可能“已保留但未使用”，操作系统页缓存也可能被回收，因此单一时刻的 free 数值需要结合分配器指标理解。
+
+#### 9.2 Roofline 思路
+
+算术强度 `I = 运算量 / 从慢层级搬运的字节数`。若 `I × 有效内存带宽` 低于可达计算吞吐，内核偏带宽受限；反之偏计算受限。关键是“从哪一层搬多少字节”：L2 命中时不应全部计入 HBM，跨 NVLink/RDMA 时还要分别计算互连强度。
+
+#### 9.3 多层最短板
+
+端到端吞吐近似受以下最慢阶段限制：
+
+`存储读取 → CPU/解压 → PCIe/C2C → HBM → GPU 计算 → NVLink 集合通信 → RDMA 跨节点 → 写回`
+
+流水化可重叠阶段，但不能让每个阶段的资源消耗消失。应同时测 GPU 活跃度、HBM 吞吐、PCIe/NVLink 计数器、NIC 端口利用、CPU 使用和存储带宽。
+
+### 十、常见症状与定位
+
+| 症状 | 可能原因 | 首要验证 |
+|---|---|---|
+| 显存未满却 OOM | 连续块/碎片、workspace 峰值、分配器保留、MIG 边界 | 框架 memory snapshot、实际 profile |
+| Unified Memory 突然变慢 | 页迁移、超额订阅、CPU/GPU 乒乓访问 | GPU page fault、迁移字节、prefetch 实验 |
+| 多 GPU 总容量够仍无法加载 | 应用没有分片、单 rank 复制完整权重、临时峰值 | 每 rank 分配时间线与分片配置 |
+| NVLink 存在但收益小 | 远端细粒度访问、通信未重叠、局部性差 | `nvidia-smi topo`、NCCL/应用 trace [NP38] |
+| GPUDirect 回退 | 拓扑、ACS/IOMMU、驱动、DMA-BUF/peermem、容器权限 | NCCL 日志、P2P/RDMA 微基准 [NP46][NP63] |
+| GB10 大模型很慢 | 容量可放下但 LPDDR 带宽/计算不足、CPU/GPU 争用 | 内存带宽、Tensor 利用、量化内核覆盖 |
+| MIG 实例抖动 | profile 不合适、共享 CPU/NIC/存储瓶颈 | 实例级 DCGM + 主机/网络指标 [NP29][NP45] |
+
+### 十一、验证清单
+
+1. 画出物理内存：CPU DRAM/LPDDR、每 GPU HBM/GDDR、NIC/DPU 本地内存、NVMe。
+2. 画出地址与一致性：UVA、managed、C2C coherent、P2P、RDMA registration。
+3. 对每个大对象记录 owner、生命周期、读写方、目标层级和迁移/通信频率。
+4. 用真实 shape 测 HBM 有效带宽、L2 命中和 shared bank conflict。[NP26]
+5. 压测峰值 batch/context，留出通信与临时工作区余量。
+6. 多 GPU 分别测单向 P2P、双向 P2P、集合通信与应用 trace。
+7. 跨节点确认注册、DMA 路径和同步正确性，不把能跑当作已启用 GPUDirect。[NP35]
+8. 对统一内存做冷启动、热稳态、超额订阅和 CPU/GPU 交替访问四组实验。
+9. 对 MIG 记录 profile、GI/CI 拓扑、调度标签和重配置流程。[NP29]
+10. 升级驱动/CUDA 后重跑内存正确性与性能基线。
+
+### 十二、结论
+
+NVIDIA 内存系统的真正价值在于多层协作：寄存器和 shared 提供线程局部复用，L2/HBM/GDDR/LPDDR承载不同容量与带宽，虚拟内存改善可编程性，NVLink-C2C 提供一致性，NVLink/NVSwitch 扩展 GPU 邻域，GPUDirect 把 NIC/存储带入 DMA 路径。任何一层的“统一”都没有消灭物理距离；优秀的系统设计是在统一语义下仍然尊重数据局部性。
+
+
+---
+
+## NVIDIA GPU 服务器与机柜系统：从 PCIe 节点、HGX/DGX 到 GB200/GB300 NVL72
+
+> 快照日期：2026-08-04。本文的“节点”“托盘”“机柜”“NVLink 域”“Scalable Unit（SU）”“SuperPOD”均为不同层级。规格引用 NVIDIA 当前用户指南和参考架构；GB200 与 GB300 的网络、显存和功率数字不混用。
+
+### 一、五级系统边界
+
+```text
+GPU/超级芯片
+  └─ 板卡或模组（PCIe / SXM / Grace Blackwell compute board）
+      └─ 节点或计算托盘（CPU、GPU、NIC、DPU、NVMe、BMC）
+          └─ 机柜 / NVLink L1 域（NVL72 或传统多节点机柜）
+              └─ 集群 / SU / SuperPOD（计算 fabric、存储、管理与控制平面）
+```
+
+如果不先声明层级，“系统有多少显存”“NVLink 有多大带宽”“功耗是多少”都会产生数量级错误。72 GPU 的机柜聚合值不能写到单 GPU 行；机柜约 120/142kW 也不是某个 GPU 的 TDP。[NP39][NP41]
+
+### 二、传统 PCIe GPU 服务器
+
+传统服务器由一或两路 x86/Arm CPU、PCIe Root Complex/switch、若干 PCIe GPU、NIC/HCA、NVMe、BMC 与风冷/液冷组成。优点是 OEM 选择广、卡型多、单机可承担推理/虚拟化/训练；限制是 GPU-GPU P2P 受 PCIe/NUMA 拓扑约束。
+
+典型验收要回答：每张 GPU 实际链宽/代际；GPU 与 HCA 是否处于适合 GPUDirect 的同一 PCIe 层级；跨 CPU socket 是否经过 UPI/Infinity Fabric；ACS/IOMMU 是否让 P2P 绕行；所有卡满载时是否降频。[NP35][NP38]
+
+PCIe 服务器的“8 GPU”不等价于 HGX 8-GPU。若没有 NVSwitch，任意两 GPU 的带宽、跳数和 P2P 可用性可能不同；集合通信需要根据拓扑选择环/树，并尽量保持进程与 CPU/NIC 的 NUMA 亲和。
+
+### 三、HGX：OEM 服务器的 GPU 基础平台
+
+HGX 通常把 SXM GPU、NVSwitch、基板和高速 I/O 组织为数据中心计算底座，由 OEM 加入 CPU、内存、NIC、存储、机箱、电源、BMC 和冷却。它不是一个统一整机 SKU，因此相同“HGX H100”服务器仍可能因 CPU、NIC 比例、PCIe switch、固件和风道产生差异。
+
+采购 HGX 系统时，要同时索取 OEM block diagram、GPU/NIC affinity、支持的 ConnectX/BlueField 料号、NVSwitch 管理方式、BMC/Redfish schema、最大持续功耗和维修流程。NVIDIA GPU 数据表不能替代 OEM 系统规格。
+
+### 四、DGX：经过整机集成验证的参考系统
+
+DGX 在 GPU 基础平台之上固定 CPU、NIC、NVMe、固件、DGX OS/软件栈、遥测与支持边界。其价值不仅是 GPU 数量，还包括经过验证的拓扑、容器、驱动、诊断和参考架构。DGX B200 等传统节点仍可装入标准机柜；DGX GB200/GB300 则进入原生机柜级设计。[NP40][NP44]
+
+“DGX”也不是永恒不变的同一形态。DGX Spark 是桌面级 GB10 系统，DGX H100/B200 是多 GPU 服务器，DGX GB200/GB300 是机柜级 Grace Blackwell 系统。运维手册和故障域必须按具体产品族选择。[NP23][NP39]
+
+### 五、NVL72 物理构成
+
+#### 5.1 GB200/GB300 共通骨架
+
+当前 DGX GB Rack Scale Systems 硬件指南定义一个 NVL72 机柜含：
+
+- 18 个 1RU 计算托盘，每托盘 2 个 Grace CPU 与 4 个 Blackwell GPU；
+- 9 个 1RU NVLink switch tray；
+- 2 个机顶管理交换机；
+- 无源铜缆 cartridge/backplane、供电 shelves 与 bus bar；
+- 贯穿机柜的液冷 manifolds，以及用于其他部件的风冷路径。[NP39]
+
+因此整柜共有 36 个 Grace CPU 和 72 个 GPU。计算托盘通过背部连接器进入 NVSwitch 托盘，机柜后部还承载线缆管理、液冷进出水、cartridge 与电源母排。维护空间不只是机柜正面的 RU 数，还包括后部管路、铜缆和电源操作半径。[NP39]
+
+#### 5.2 计算托盘
+
+计算托盘是可运行 OS 的节点。GB Rack 指南给出的 GB200 类托盘配置包括 4 个 ConnectX-7 400G 单口 NIC、2 个双口 400G BlueField-3、4 个 3.84TB E1.S NVMe 数据缓存、1 个 1.92TB M.2 启动盘以及 BMC/HMC 管理接口。[NP39]
+
+GB300 的企业参考架构使用 ConnectX-8：每托盘 4 个 B300 GPU、2 个 Grace CPU、4 个 ConnectX-8 HCA 和一个 BlueField-3 DPU；官方组件页给出托盘聚合 1,152GB HBM3e，整机内 72 GPU 通过第五代 NVLink/NVSwitch 形成 L1 域。[NP41]
+
+这正说明 GB200 与 GB300 不能共用一行网络/内存表。最终交付还会因 NVIDIA/OEM 版本与 fabric 选择不同，必须以锁定 BOM 和现场 `lspci`/BMC inventory 验证。
+
+#### 5.3 NVLink switch tray
+
+每个交换托盘含 2 个 NVSwitch，单个 switch 有 72 个 NVLink 端口，并运行 NVOS、fabric manager/switch manager 与 BMC/安全组件。9 个托盘共提供 18 个 NVSwitch，使机柜内每个 GPU 接入相应交换结构。[NP39][NP41]
+
+这里的交换结构是 GPU fabric，不是普通 Ethernet TOR。它承载 GPU 内存语义和 NCCL 本机柜集合通信；管理 TOR 只连接 BMC 等带外接口；跨机柜计算 traffic 则进入 ConnectX fabric。把三种交换机混称“网络交换机”会导致布线和容量规划错误。
+
+### 六、三到四个独立网络平面
+
+#### 6.1 L1 NVLink 域
+
+NVL72 的 72 GPU 在机柜内通过 NVLink/NVSwitch 形成高带宽域，用于 P2P 与集合通信。它不是 IP 网络，也不是跨任意数量机柜的无限 fabric。[NP39][NP41]
+
+#### 6.2 东西向计算网络
+
+跨托盘但超出 NVLink 域、尤其跨机柜的训练/HPC 流量由 ConnectX HCA/NIC 进入 InfiniBand 或 Ethernet/RoCE fabric。GB300 参考架构把它称为 East/West compute traffic，并为每托盘配置多个 ConnectX-8，强调 GPU/NIC 均衡与 RDMA/GPUDirect。[NP41][NP42]
+
+#### 6.3 南北向客户/存储网络
+
+数据集、checkpoint、对象/并行文件系统、用户入口和服务流量属于 North/South。GB300 参考架构以 BlueField-3 承担此类流量、存储加速、安全隔离和基础设施卸载，与计算 HCA 分工。[NP41][NP53]
+
+#### 6.4 带外管理网络
+
+BMC、BlueField BMC、NVLink switch tray 管理接口和电源/液冷控制接入独立 OOB 网络。它用于 provisioning、Redfish、遥测和恢复，不应承载训练数据。管理 TOR 的冗余、地址、AAA、日志和固件访问策略属于关键基础设施。[NP39][NP44]
+
+### 七、GB200 与 GB300 的口径对照
+
+| 项目 | DGX GB200/NVL72 指南常见口径 | GB300 NVL72 参考架构口径 | 说明 |
+|---|---|---|---|
+| GPU/Grace | 72 Blackwell GPU / 36 Grace CPU | 72 Blackwell Ultra B300 / 36 Grace CPU | 代际和显存不同 |
+| 计算托盘 | 18 × 1RU，每托盘 4 GPU/2 CPU | 同一 18 托盘骨架 | 具体 board/BOM 需核验 |
+| NVLink 交换托盘 | 9 × 1RU，每托盘 2 NVSwitch | 9 个，第五代 NVLink | 形成 72 GPU L1 域 |
+| 计算 NIC | 指南列 4 × ConnectX-7 400G/托盘 | 4 × ConnectX-8，最高 800Gb/s 级/托盘配置 | 不可跨代套用 |
+| 存储/客户网络 | BlueField-3 双口 400G 口径 | 每托盘 BlueField-3 B3240 | 以交付 BOM 为准 |
+| 托盘本地存储 | 4×3.84TB E1.S + 1×1.92TB M.2 | 4 E1.S cache + 1 M.2 OS | RAID/容量可能随版本 |
+| 机柜功率 | 硬件指南约 120kW | 参考架构最高 142kW | 典型、额定、最大与冗余定义不同 |
+| 冷却 | CPU/GPU 液冷，其他部件有风冷 | 液冷 MGX、集成泄漏检测 | 设施需按 OEM/现场设计 |
+
+官方硬件指南与 GB300 参考架构的数字服务于不同版本与设计点。工程文件应把“资料版本—具体 BOM—设施设计值”三者绑定，不能只保留一个无来源数字。[NP39][NP41]
+
+### 八、功率与液冷：机柜部署的第一性约束
+
+#### 8.1 功率不能只看平均值
+
+GB Rack 指南写约 120kW，并描述 8 个 power shelves、每 shelf 6 个 5.5kW PSU、母排配电及冗余；GB300 企业参考架构给出全柜最高 142kW。[NP39][NP41]
+
+设施设计需分别记录：IT 最大值、典型模型稳态、瞬态、冗余方式、输入电压、PDU/whip、bus bar、上游 UPS/发电、维护旁路和可接受降额。把 PSU 名义总和直接当持续 IT 负载，或把典型功率当断路器设计值，都会有风险。
+
+#### 8.2 液冷边界
+
+计算托盘的 CPU/GPU 冷板接入机柜 manifolds；网络、存储等组件仍可能由风扇冷却。[NP39] 因而数据中心同时需要满足液路的供回水温、流量、压差、水质、接头与泄漏检测，也要满足残余风冷和机房热排放。
+
+CDU 是设施水与技术冷却回路之间的重要边界。应核验额定/冗余 CDU 能力、泵故障、过滤、补液、凝露控制、泄漏联锁、排水和维护期间的降载策略。液冷 ready 不等于把水管接上即可。
+
+#### 8.3 重量与地板
+
+高密度机柜还需检查运输路径、承重、地板点载荷、抗震、门/电梯尺寸、后部服务空间和铜缆最小弯曲半径。精确数值以最终 OEM site planning guide 为准；本文不从不同机柜版本推测通用重量。
+
+### 九、布线和 fabric 设计
+
+#### 9.1 机柜内铜缆背板
+
+NVLink passive copper cartridge/backplane 属于系统的一部分，不应像普通网络跳线那样任意替换。安装/维护应遵守序列、标签、插拔寿命和训练/健康检查，避免在未下电或未隔离 fabric 时操作。[NP39]
+
+#### 9.2 跨柜计算 fabric
+
+InfiniBand 或 Ethernet/RoCE 的 leaf/spine 端口数、rail 数、阻塞比、光模块、线缆长度和路由策略必须从每托盘 HCA 数反推。若每 GPU 计算能力升级而网络不同比例升级，AllReduce/All-to-All 会迅速成为瓶颈。[NP41][NP43]
+
+双平面/多 rail 可提高总带宽和故障隔离，但需要 NCCL、路由和作业放置协同。仅插上两张 NIC 不保证应用自动均匀使用；必须用端口计数器和 NCCL 日志验证。
+
+#### 9.3 存储 fabric
+
+checkpoint 和训练输入会制造突发流量。存储网络应按并发作业、恢复窗口、checkpoint 大小和频率设计，而不是按单节点顺序读取峰值。BlueField/GDS 可减少 CPU staging，但后端文件系统、交换与 NVMe 仍需提供端到端带宽。[NP36][NP41]
+
+### 十、故障域与可维护性
+
+| 层级 | 典型故障 | 影响范围 | 首要观测/动作 |
+|---|---|---|---|
+| GPU/HBM | ECC、row remap、降频、Xid | 单 GPU，可能拖住 communicator | DCGM、驱动日志、隔离/诊断 [NP45] |
+| 计算托盘 | CPU、NIC、DPU、NVMe、冷板 | 4 GPU/2 CPU 节点 | BMC/HMC、排空作业、FRU 流程 |
+| NVLink switch/link | link training、switch ASIC/control plane | 部分或整个 72-GPU 域 | NVOS/NMX/fabric manager、拓扑健康 |
+| 计算 fabric | HCA、光模块、交换端口、拥塞 | 跨节点/跨柜作业 | 端口错误/ECN/PFC、RDMA 测试、NCCL RAS |
+| 电源 shelf/bus bar | PSU、feed、断路器 | 柜内多个托盘 | 冗余状态、负载转移、设施联动 |
+| 液冷 | 泵、泄漏、流量、温度 | 托盘到整柜 | 传感器、联锁、降载/停机 |
+| 管理平面 | BMC、TOR、认证、控制节点 | 无法部署/恢复，计算可能仍运行 | OOB 冗余、备份配置、break-glass |
+
+可服务性不是“硬件能热插拔”一个属性。它包括作业排空、fabric 重配置、固件兼容、FRU 库存、液路隔离、重新训练链路、重新加入调度器和性能回归。DGX Mission Control/DCGM 等覆盖部分流程，但仍需现场 runbook。[NP44][NP45]
+
+### 十一、部署验收分阶段
+
+#### 阶段 A：设施
+
+- 验证电源 feed、相位/负载、冗余、接地、EPO 与维护旁路。
+- 验证 CDU、流量、温度、压力、水质、泄漏与凝露联锁。
+- 验证地板、运输路径、机柜固定、前后维护空间。
+
+#### 阶段 B：物理资产
+
+- 盘点 18 个计算托盘、9 个 NVLink switch tray、power shelves、TOR、线缆和固件。
+- 将序列号、BMC/HMC、GPU/NIC/DPU/NVSwitch inventory 写入 CMDB。
+- 核对实际 BOM 是 GB200 还是 GB300 版本，不从机柜外观推断。[NP39]
+
+#### 阶段 C：单托盘
+
+- 运行 CPU、内存、GPU、E1.S/M.2、NIC/DPU 和冷却压力测试。
+- 校验 PCIe 链宽/速率、GPU/NIC affinity、时钟、温度、功率和错误计数。
+- 记录每托盘基线，便于之后识别 outlier。
+
+#### 阶段 D：NVLink 域
+
+- 验证 72 GPU 拓扑、所有 link、NVSwitch 健康与 P2P 带宽矩阵。
+- 运行单柜 NCCL collectives，检查 rank 对称性、busbw 和错误。
+- 注入单 link/单 GPU/单托盘隔离演练，验证可诊断性。
+
+#### 阶段 E：跨柜 fabric
+
+- 分 rail 测 RDMA 单向/双向、消息率、延迟和拥塞。
+- 运行多柜 NCCL，并与单柜结果分层比较。
+- 同时压测存储 checkpoint，确认计算与存储平面不会意外互相挤占。
+
+#### 阶段 F：应用与恢复
+
+- 使用目标模型、并行策略、精度和序列长度做 soak test。
+- 演练节点重启、HCA/交换端口故障、作业 checkpoint/restart 和控制平面恢复。
+- 固化驱动、CUDA、NCCL、firmware 与容器版本，建立升级回滚门禁。
+
+### 十二、容量规划公式
+
+#### 12.1 GPU 与内存
+
+`机柜 GPU 数 = 18 托盘 × 4 GPU = 72`
+
+`整柜名义 HBM = 单 GPU HBM × 72`
+
+名义总量不等于单 rank 可直接分配容量，应用仍需分片并承担通信。[NP39][NP41]
+
+#### 12.2 计算网络
+
+`所需 leaf 端口 = 每托盘启用 HCA 端口 × 托盘数 × 机柜数 + 冗余/扩展余量`
+
+还需按 rail 物理隔离、breakout、spine 上联和阻塞比展开。端口数正确但 oversubscription 过高，仍无法支撑全局集合通信。
+
+#### 12.3 存储恢复窗口
+
+`checkpoint 所需平均吞吐 = 总 checkpoint 字节 ÷ 目标写入窗口`
+
+若 N 个作业可能同时 checkpoint，应按并发和尾延迟设计。恢复读取、元数据、纠删码/复制和网络协议会增加后端负担。
+
+#### 12.4 设施余量
+
+设施容量不能简单用 IT 峰值乘固定百分比。应将冗余模式、环境设计点、泵/风扇、CDU、配电损耗、瞬态与未来扩展纳入电气/机械工程计算，并由具资质团队审核。
+
+### 十三、采购问题清单
+
+1. 报价对应 GB200 还是 GB300，具体 revision/BOM/firmware 是什么？
+2. 每托盘 HCA/DPU 型号、端口、速率、InfiniBand/Ethernet 模式是什么？
+3. 72 GPU NVLink 域的健康管理、固件兼容和更换流程是什么？
+4. 机柜功率数字是典型、最大、设施输入还是 IT 输出？冗余如何定义？
+5. CDU、facility water、二次回路和泄漏责任边界由谁承担？
+6. 光模块、DAC/AOC、交换机、rail 和线缆是否包含，支持距离是多少？
+7. 控制、管理、计算和存储网络各自的交换与地址设计是什么？
+8. 到货验收是否包含单托盘、单柜、多柜 NCCL/RDMA 和目标应用基线？
+9. GPU、NVSwitch、HCA、DPU、电源和液冷 FRU 的 SLA/库存在哪里？
+10. 软件/固件升级由谁认证，失败如何回滚，是否需要整柜停机？
+
+### 十四、结论
+
+NVIDIA GPU 系统已从“服务器里插几张加速卡”演进到由计算托盘、NVLink 交换域、RDMA fabric、DPU、存储、电源、液冷和控制软件共同定义的机柜级计算机。NVL72 的高性能来自这套共同设计；部署成功也必须以整套系统为验收单位，而不是看到 72 张 GPU 在线就算完成。
+
+
+---
+
+## NVIDIA 端到端数据路径：PCIe、NVLink、NVSwitch、CXL 与 GPUDirect
+
+> 本文不把互连做成峰值表，而是沿一次真实数据移动追踪：数据在哪里、谁发起 DMA、经过哪些交换、在哪里同步、哪一段最窄。PCIe/CXL 的标准能力不等于某个 NVIDIA 产品已实现全部特性；产品行为以对应用户指南为准。
+
+### 一、端到端总图
+
+```text
+远端存储/节点
+      │  Ethernet/RoCE 或 InfiniBand
+      ▼
+ NIC/HCA/BlueField ── PCIe ── CPU Root Complex / PCIe switch ── GPU
+      │                                                   │
+      │ GPUDirect RDMA / Storage                          ├─ HBM/GDDR
+      └────────────────────────────── DMA ────────────────┘
+                                                          │
+                                               NVLink / NVSwitch
+                                                          │
+                                                    其他 GPU HBM
+
+Grace Hopper / Grace Blackwell 内部：CPU ── NVLink-C2C coherent ── GPU
+```
+
+一条训练数据可能从并行文件系统进入 NIC/DPU，经主机页缓存/CPU 预处理，再通过 PCIe/C2C 到 GPU；也可能借助 GDS 直接 DMA 到 GPU 缓冲。反向传播产生的梯度先在机柜内通过 NVLink/NVSwitch归约，跨柜部分再由 HCA 通过 RDMA fabric 交换，最终写回 GPU HBM。每一段都有独立带宽、队列、错误与同步语义。[NP35][NP36][NP39]
+
+### 二、PCIe：通用 I/O 骨架
+
+#### 2.1 lane、代际与方向
+
+PCIe 是分组化、点到点、全双工串行互连。常见 GPU 使用 x16，NIC/HCA/DPU 可能使用 x16/x8 等；实际链宽和速率由端点、主板走线、switch、CPU Root Port 与 BIOS 共同协商。规范原始传输率不能直接当应用 payload GB/s，编码、协议头、流控和软件都会降低有效值。[NP33]
+
+粗略建模时应明确：
+
+- 单向还是双向同时传输；
+- 每秒 gigatransfers、Gbit/s 还是 GB/s；
+- Gen4/Gen5/Gen6 编码与 FLIT/协议开销；
+- x16 是否实际降为 x8，是否降代；
+- 事务大小、读写方向与 completion 往返。
+
+不要把“PCIe Gen5 x16 理论双向聚合”与“GPU 单向 H2D 有效带宽”写成同一指标。
+
+#### 2.2 Root Complex 与 NUMA
+
+GPU 和 HCA 若位于同一 PCIe switch/Root Complex，GPUDirect 路径通常更短；若跨 CPU socket，流量可能经过 CPU 间互连；某些平台不支持跨 Root Complex 的 P2P。CUDA GPUDirect 文档把 PCIe 拓扑距离列为核心设计条件。[NP35][NP46]
+
+进程也要匹配 NUMA：负责提交、网络进度和数据准备的 CPU 线程应靠近相关 GPU/HCA。否则即使 GPU-HCA DMA 很直接，控制路径、队列和主机内存仍可能跨 socket。
+
+#### 2.3 PCIe switch 与 oversubscription
+
+PCIe switch 可扩展端点数并提供 P2P，但上行总带宽可能低于所有下行之和。GPU、NIC 和 NVMe 同时满载时，上行 oversubscription 会暴露。系统 block diagram 应标出每条上行，而不是只列端口数量。
+
+#### 2.4 ACS、IOMMU 与 ATS
+
+ACS 可把 P2P 请求重定向到 Root Complex，影响直接路径；IOMMU 提供地址转换与隔离，但不合适配置会阻碍 GPUDirect。虚拟机通常依赖 ACS，不能简单关闭；NCCL 官方建议在相应虚拟化场景由 NIC 使用 ATS，并确认容器/VM 看到正确 `/sys` PCI 拓扑。[NP46][NP63]
+
+生产环境不应照抄“用 `setpci` 关 ACS”而忽略安全与虚拟化。应先确认平台/IOMMU/驱动支持矩阵，评估隔离影响，并通过受支持 BIOS/OEM 配置变更。
+
+### 三、BAR、映射与 P2P
+
+PCIe BAR 将设备资源暴露到系统地址空间。GPU 显存的可映射窗口、Resizable BAR、驱动页表与 IOMMU 共同影响 CPU/第三方设备访问。GPUDirect RDMA 需要把 GPU 内存页注册并映射给 peer device，不能把任意 CUDA 指针直接交给 NIC 就假设生效。[NP35]
+
+CUDA P2P 流程通常包括：查询 `cudaDeviceCanAccessPeer`，在上下文中启用 peer access，然后使用 P2P copy 或远端指针。支持矩阵受系统拓扑、MIG、虚拟化与驱动影响。[NP37]
+
+#### 3.1 数据可达与性能是两次验收
+
+第一步验证正确性：peer access 是否可启用、数据是否一致。第二步验证路径：带宽、延迟、双向并发和拓扑是否符合预期。若驱动回退到主机 staging，程序仍可能给出正确结果，却消耗额外 CPU/内存带宽。
+
+### 四、NVLink：GPU 高带宽邻域
+
+NVLink 是 NVIDIA 的高速设备互连，不替代 PCIe 的通用枚举和 I/O 生态。不同代 NVLink 的链数、每 link 速率、连接对象和一致性能力不同；必须按具体 GPU/系统读取。[NP30]
+
+#### 4.1 直连 NVLink
+
+早期 P100/V100/A100 系统可把 GPU 以 mesh/cube 等拓扑直连。任意两 GPU 可能有不同跳数或链数，NCCL 会根据拓扑组织 ring/tree。`nvidia-smi topo -m` 可展示 GPU、NIC、CPU affinity 与 NVLink/PCIe 关系。[NP15][NP16][NP18][NP38]
+
+#### 4.2 NVSwitch
+
+NVSwitch 把多个 GPU 连接成交换域，减轻直连拓扑的不对称。HGX/DGX 8-GPU 系统和 NVL72 的交换规模不同；GB200/GB300 使用 9 个 NVLink switch tray，把 72 GPU 组成机柜 L1 域。[NP39][NP41]
+
+NVSwitch 的“全互连”仍受每 GPU 注入带宽、交换端口、消息模式和目标 HBM 控制器限制。All-to-all、AllReduce 和单对单 copy 对 fabric 的压力不同，不能用一个 ping-pong 带宽代表所有集合通信。
+
+#### 4.3 NVLink 远端 load/store
+
+GPU 可通过受支持的 P2P 地址直接访问远端显存，这有利于细粒度共享和通信库。但远端延迟/带宽不同于本地 HBM；原子和同步还需要相应内存模型。常用设计是批量化通信或由 NCCL/NVSHMEM 管理，而不是让普通内核无规则地遍历远端内存。
+
+### 五、NVLink-C2C：一致性芯片间互连
+
+NVLink-C2C 面向芯粒和 CPU-GPU superchip 连接，支持 Grace Hopper/Grace Blackwell 的一致性内存协作。它和 GPU-GPU NVLink 名称相近但层级不同：C2C 连接同一超级芯片中的处理器/芯粒，NVLink/NVSwitch 则构建 GPU 邻域或机柜域。[NP28][NP31]
+
+一致性让 CPU/GPU 更容易共享复杂数据结构，减少显式 copy 和软件 cache management，但 CPU LPDDR 与 GPU HBM 仍有不同的本地性。应用应通过 profiler 检查实际访问落点，不应把整个一致性地址空间当成均匀内存。
+
+### 六、CXL：标准能力与 NVIDIA 实现必须分开
+
+CXL 建立在 PCIe 物理层之上，定义 CXL.io、CXL.cache、CXL.mem 等协议，用于设备发现/I/O、缓存一致性和内存语义。[NP34]
+
+“服务器支持 PCIe Gen5”不能推出“支持 CXL.mem”；“CPU 支持 CXL”也不能推出 GPU 显存自动成为 CXL 内存扩展器。讨论 NVIDIA 平台时应列出：CPU/设备的 CXL 版本、支持的设备类型、固件/OS、内存映射、热插拔/RAS 和实际拓扑。若产品数据表未明确，写“未确认”，不从标准能力反推产品实现。
+
+CXL 与 NVLink-C2C/NVLink可以共存：一个面向开放 I/O/内存生态，另一个为 NVIDIA GPU/CPU 提供专用高带宽路径。系统架构师应按设备互操作、带宽、延迟、一致性范围和供应商支持选择，而不是把它们看成单一排行榜。
+
+### 七、GPUDirect RDMA：NIC 到显存的直接 DMA
+
+#### 7.1 传统路径
+
+```text
+远端 NIC → 主机内存 → CPU/运行时 → cudaMemcpy → GPU HBM
+```
+
+数据先落主机缓冲，再通过 PCIe 复制到 GPU。该路径兼容性好，但多一次内存流量和同步，CPU 参与更多。
+
+#### 7.2 GPUDirect RDMA 路径
+
+```text
+远端 NIC/HCA → PCIe P2P DMA → GPU HBM
+```
+
+支持的 NIC/HCA 直接 DMA 到已注册 GPU 内存，减少主机 staging。控制面仍由 CPU/驱动提交 work request、维护队列和处理完成；“direct”不等于 CPU 从系统中消失。[NP35][NP46]
+
+#### 7.3 必要条件
+
+- 支持的 GPU、驱动、NIC/HCA、固件与内核模块或 DMA-BUF 路径；
+- 合适的 PCIe 拓扑和 IOMMU/ACS 配置；
+- GPU 内存注册、pin/mapping 与注册缓存；
+- CUDA 与 NIC DMA 的正确同步；
+- 容器/VM 获得设备、内存锁定、IPC、`/sys` 拓扑等权限。[NP35][NP63]
+
+#### 7.4 为什么“日志写 GDR”仍要测
+
+即使 NCCL 日志显示 GDR，实际吞吐仍可能受 PCIe 降宽、NUMA、NIC rail、交换拥塞或消息尺寸限制。应同时采集 NCCL transport 日志、PCIe link 状态、HCA port counter 和端到端 bus bandwidth。
+
+### 八、GPUDirect Storage：存储到 GPU
+
+GDS 通过 cuFile 与兼容文件系统/块设备路径减少存储数据经 CPU bounce buffer 的复制，让 NIC/NVMe DMA 更直接地服务 GPU 缓冲。[NP36]
+
+但数据预处理、解压、解析、shuffle 和增广可能仍需要 CPU/DPU/GPU kernel；文件系统元数据和小 I/O 也不会因 GDS 自动消失。验收要区分：原始块吞吐、文件系统吞吐、cuFile 读到 GPU 的吞吐、数据加载器有效样本/s 和 GPU 等待时间。
+
+如果 GDS 条件不满足，库可能使用兼容回退路径。正确性不等于 direct path 已生效，应检查 GDS 日志/状态与 CPU 内存带宽。
+
+### 九、七种典型路径
+
+#### 9.1 CPU pageable memory → GPU
+
+运行时可能先复制到 pinned staging，再 DMA 到 GPU。适合易用性，不适合大量频繁小拷贝。优化方向是批量化、固定页内存、异步 stream 与双缓冲。[NP26]
+
+#### 9.2 CPU pinned memory → GPU
+
+DMA 可直接使用固定页，带宽与异步性更可预测；过量 pin 会影响 OS 内存管理。NUMA 放置仍重要。
+
+#### 9.3 同节点 GPU → GPU，经 PCIe
+
+若 P2P 支持，直接传输；否则经 host staging。路径受 switch/Root Complex/ACS 约束。[NP37][NP63]
+
+#### 9.4 同域 GPU → GPU，经 NVLink/NVSwitch
+
+适合高频 P2P 和 NCCL 集合通信。需检查链路状态、拓扑、远端 HBM 与通信重叠。[NP30][NP38]
+
+#### 9.5 跨节点 GPU → GPU，经 RDMA
+
+GPU buffer 注册给 HCA，HCA 通过 InfiniBand/RoCE 发送，远端 HCA DMA 到目标 GPU。瓶颈可能位于两端 PCIe、NIC、leaf/spine、拥塞控制或目标 HBM。[NP35]
+
+#### 9.6 存储 → GPU，经 GDS
+
+NVMe 或网络文件系统数据经兼容 DMA 路径进入 GPU。数据格式若需要 CPU 解码，整体 pipeline 仍可能 CPU-bound。[NP36]
+
+#### 9.7 Grace CPU memory ↔ GPU HBM，经 C2C
+
+硬件一致性改善共享指针和异构任务编排，但 placement 决定性能。适合用统一地址表达复杂结构，再将热工作集保留在执行者的本地内存。[NP28]
+
+### 十、带宽记账方法
+
+#### 10.1 统一单位
+
+网络常写 Gb/s，内存常写 GB/s。先除以 8，再扣编码/协议/包头，才能与单向 payload 比较。不要把 full-duplex 聚合值当单向吞吐。
+
+#### 10.2 最窄链路
+
+对一条路径，粗略上限是各串行段有效带宽的最小值：
+
+`B_path ≤ min(B_storage, B_NIC, B_PCIe, B_NVLink, B_memory)`
+
+若有多 rail 或多 GPU 并行，还要考虑共享上行、交换阻塞与目标端注入率。端点数量乘以单端口速率只给出无共享时的理论和。
+
+#### 10.3 延迟与小消息
+
+小消息受软件调用、doorbell、队列、PCIe transaction、网络 hop 和同步支配，峰值带宽无意义。集合通信应在应用实际消息尺寸和并发下测，而非只用 1GB buffer。
+
+#### 10.4 双向与争用
+
+PCIe/NVLink/NIC 可全双工不代表所有内部资源完全独立。DMA engine、PCIe switch 上行、HBM 读写、NIC packet processing 和 fabric 都可能争用。用同时双向基准和应用 trace 验证。
+
+### 十一、观测工具与证据链
+
+| 层 | 观测 | 要回答的问题 |
+|---|---|---|
+| GPU/NVLink | `nvidia-smi topo -m/-p2p`、链路状态、DCGM | P2P 是否允许，拓扑/链路是否健康 [NP38][NP45] |
+| PCIe | `lspci -tvv`、BDF、LnkCap/LnkSta、ACS/ATS | 是否降代/降宽，GPU-HCA 距离，重定向是否存在 |
+| CUDA | `p2pBandwidthLatencyTest`、profiler | 实际 P2P 路径、copy/远端访问耗时 |
+| RDMA | `ibv_devinfo`、`rdma link`、perftest、端口计数器 | HCA/端口状态、GID、RDMA 带宽/错误 |
+| NCCL | `NCCL_DEBUG=INFO`、拓扑/NET 日志、nccl-tests | 选择了 P2P/SHM/NET 哪条 transport [NP57][NP60] |
+| 存储 | GDS status/log、cuFile samples、文件系统计数器 | direct path 还是 compatibility mode [NP36] |
+| 应用 | Nsight Systems/框架 profiler | 计算、copy、collective 是否重叠，瓶颈在哪一层 |
+
+调试变量应短期、可追踪使用。完成定位后删除强制算法/禁用 P2P 等变量，以免配置永久掩盖自动拓扑选择。[NP57]
+
+### 十二、设计决策树
+
+1. **数据是否在同一 GPU？** 是：优化片上/HBM；否：继续。
+2. **是否同一 NVLink/NVSwitch 域？** 是：优先 P2P/NCCL，经实测验证；否：继续。
+3. **是否同一主机且 PCIe P2P 可用？** 是：使用直接 P2P；否：评估 host staging。
+4. **是否跨主机？** 选择 InfiniBand 或 Ethernet/RoCE，验证 GPUDirect RDMA。
+5. **数据源是否是存储？** 评估 GDS，同时确认文件系统与预处理链。
+6. **是否 Grace 一致性系统？** 用一致性简化共享，但保留 placement 策略。
+7. **是否考虑 CXL？** 只依据具体平台正式支持项，不从 PCIe 版本推测。
+
+### 十三、常见误区
+
+- “NVLink 比 PCIe 快，所以系统不需要 PCIe”：错误。GPU/NIC/NVMe 枚举和大量 I/O 仍依赖 PCIe。
+- “72 GPU NVLink 域等于 72 GPU 共享 HBM”：错误。需要软件分片/通信，远端访问有成本。
+- “RDMA 是一种交换机”：错误。RDMA 是远程内存访问语义/传输能力，可运行于 InfiniBand 或 RoCE。
+- “GPUDirect 就是完全零拷贝、零 CPU”：错误。DMA 仍搬数据，CPU/驱动仍有控制面工作。[NP35]
+- “CXL 设备都能给 GPU 扩显存”：错误。协议类型、产品实现和软件支持都要确认。[NP34]
+- “理论 lane 速率就是 NCCL 带宽”：错误。集合通信还含算法流量放大、协议与同步。[NP60]
+- “关闭 ACS 总能提速”：危险。虚拟化/安全依赖 ACS，应按平台支持方案处理。[NP63]
+
+### 十四、验收最小集
+
+1. 导出完整 PCIe tree、GPU/NIC NUMA 与 NVLink 拓扑。
+2. 校验每个端点实际链宽/代际，无意外降级。
+3. 测 CPU↔GPU pinned copy、每对 GPU P2P、双向 P2P。
+4. 测每 HCA/rail RDMA host memory 与 GPU memory，两者对照。
+5. 运行单节点与跨节点 nccl-tests，覆盖小/中/大消息。
+6. 若用 GDS，比较 direct/compatibility path 与 CPU 使用率。
+7. 运行目标模型，确认通信计算重叠和长时间错误计数。
+8. 保存 BIOS、IOMMU、ACS/ATS、驱动、固件和拓扑作为基线。
+
+### 十五、结论
+
+PCIe、NVLink、NVSwitch、NVLink-C2C、CXL 和 GPUDirect并不是互相替代的一组总线，它们分别承担通用 I/O、GPU 高带宽邻域、交换域、一致性芯片间连接、开放内存/I/O 协议和直接 DMA 优化。端到端性能来自这些层的正确拼接；最可靠的方法始终是从一个具体缓冲区出发，画出它实际经过的每一跳并测量最窄处。
+
+
+---
+
+## NVIDIA RDMA 网络：InfiniBand、RoCE、ConnectX、BlueField 与 GPUDirect
+
+> 本文面向 GPU 集群设计与排障。RDMA 不是某一种线缆或交换机，而是一套让端点绕过传统 socket 数据复制、直接对已注册内存执行读写/消息操作的机制。InfiniBand 与 RoCE 都能承载 RDMA，但控制平面、路由、拥塞和运维模型不同。
+
+### 一、RDMA 数据面最小模型
+
+```text
+应用 / NCCL / MPI / UCX
+        │  post work request
+        ▼
+Queue Pair (SQ/RQ) ── HCA/NIC ── fabric ── HCA/NIC ── 远端内存
+        │                                      │
+Completion Queue                         memory key / address
+        │
+应用轮询或事件通知
+```
+
+应用先注册内存并取得 local/remote key，创建 protection domain、queue pair（QP）与 completion queue（CQ），再向 send/receive queue 提交 work request。HCA 执行 DMA 和协议处理，完成项进入 CQ。NVIDIA DOCA/MLNX_OFED 文档给出这些资源与操作的实现入口。[NP47][NP48]
+
+GPU 场景中，已注册内存可以是主机 DRAM，也可以在满足条件时是 GPU 显存；后者通过 GPUDirect RDMA 让 HCA 直接 DMA，避免主机 bounce buffer。[NP35]
+
+### 二、核心对象与语义
+
+#### 2.1 Protection Domain 与 Memory Region
+
+PD 把 QP、MR 等资源放入保护边界。注册 MR 时，驱动/HCA 固定并映射虚拟页，产生 lkey/rkey；本地或远端操作必须使用匹配权限和 key。注册成本高，通信库常使用 registration cache。[NP46][NP47]
+
+内存注册不是纯性能开关：它关系到 DMA 权限、生命周期和安全。缓冲释放后若地址被重用而缓存未失效，可能产生数据破坏；过量 pin 主机内存会影响 OS 回收。
+
+#### 2.2 Queue Pair
+
+QP 包括发送/接收队列。常见可靠连接（RC）提供有序可靠传输；其他传输类型具有不同可靠性与连接开销。NCCL/UCX/MPI 通常替应用选择/封装这些细节，调试仍需知道 QP 状态、retry、timeout 与路径。
+
+#### 2.3 Work Request 与 Completion
+
+Send/receive、RDMA read/write 和 atomic 具有不同远端 CPU 参与程度。RDMA write 可直接写远端已授权内存；send 需要远端已发布 receive；完成只证明相应语义的本地/远端阶段，应用仍需建立数据可见性和计算同步。[NP47]
+
+#### 2.4 Doorbell、CQ moderation 与 polling
+
+小消息性能受 doorbell、WQE、PCIe transaction、CQ polling 和 inline data 影响。批量 post、选择性 signaling、CQ moderation 可减少开销，但会改变尾延迟与错误定位。训练通信库的最佳设置未必适合低延迟在线服务。
+
+### 三、InfiniBand
+
+InfiniBand 是原生 RDMA fabric，包含 HCA、交换机、Subnet Manager、地址/路径和链路层流控。LID/GID、P_Key、service level、virtual lane 与路由共同定义隔离和服务质量。[NP50]
+
+#### 3.1 优势
+
+- 端到端为 RDMA 设计，fabric 管理与遥测一致；
+- 信用式链路流控和专门的自适应路由/拥塞机制；
+- NVIDIA/Mellanox HCA、Quantum 交换与 SHARP 生态紧密；
+- 大规模 AI/HPC 有成熟参考拓扑与运维工具。
+
+#### 3.2 运维重点
+
+Subnet Manager 高可用、fabric 分区、固件一致性、线缆/光模块、路由、端口错误、symbol error、link down/recovery 与拥塞热点必须持续监控。链路显示 Active 不代表端到端路径无错误或无阻塞。[NP48][NP50]
+
+#### 3.3 SHARP
+
+SHARP 可把部分归约操作卸载到网络中的聚合层，减少端点和链路重复流量。它需要受支持的交换/HCA、SHARP manager/daemon、拓扑和通信库配置；不是所有 AllReduce、数据类型、消息尺寸和 NCCL 版本都会自动使用。[NP54]
+
+### 四、RoCE
+
+RoCE 在 Ethernet 上承载 RDMA。RoCE v1 是二层范围，RoCE v2 使用 UDP/IP，可路由扩展；GID 与网络接口/地址/VLAN 选择密切相关。[NP49]
+
+#### 4.1 为什么 AI Ethernet 不是“普通无损网”一句话
+
+大规模训练会产生同步、突发、高占用流。RoCE 需要把端主机速率控制、交换缓冲、ECN 标记、PFC、路由、QoS 和遥测作为一个闭环。某一处阈值不匹配可能造成丢包重传、PFC pause 扩散或吞吐不公平。
+
+#### 4.2 PFC
+
+Priority Flow Control 可按优先级暂停上游，帮助避免特定队列丢包，但可能产生 head-of-line blocking、pause storm 和死锁风险。应只在明确 traffic class/队列上启用，并监控 pause duration、storm 和 buffer pressure，而不是全网全优先级打开。[NP49]
+
+#### 4.3 ECN 与端侧拥塞控制
+
+交换机在队列达到阈值时标记 ECN，端点根据反馈降低注入率；NVIDIA 网卡/交换方案还可结合遥测与高级拥塞控制。阈值需与链路速率、RTT、buffer、拓扑和目标队列深度共同调优。[NP49][NP52]
+
+#### 4.4 QoS 与隔离
+
+计算、存储、管理流量可使用 VLAN/VRF、DSCP/PCP、traffic class 和独立队列/rail 隔离。必须验证标记从容器/主机到 NIC、leaf、spine、对端是否一致，避免中间设备重写后落入错误队列。
+
+### 五、InfiniBand 与 RoCE 的选择
+
+| 维度 | InfiniBand | RoCEv2 |
+|---|---|---|
+| 网络基础 | 原生 IB fabric | 标准 Ethernet/IP fabric 上的 RDMA |
+| 路由/管理 | Subnet Manager、IB 路由与分区 | IP 路由、VLAN/VRF、Ethernet 自动化 |
+| 流控/拥塞 | IB 信用/拥塞与自适应路由体系 | ECN/PFC/端侧速控/QoS 协同 |
+| 组织能力 | 适合专用 AI/HPC fabric 团队 | 可复用 Ethernet 技能与基础设施 |
+| 融合 | 通常专用计算网 | 可与其他 Ethernet 流量共基础设施，但需严格隔离 |
+| SHARP/在网计算 | NVIDIA Quantum 生态成熟 | 依 Spectrum-X/软件与具体支持 |
+| 风险 | 专用技术栈与设备规划 | 配置维度多，loss/congestion/QoS 错误更隐蔽 |
+
+没有对所有场景唯一正确的答案。选择应基于团队运维能力、既有 fabric、规模、容错目标、租户隔离、存储融合、供应链和真实 collective 测试，而不是只比较端口速率。
+
+### 六、ConnectX：计算网络端点
+
+ConnectX HCA/SuperNIC 承担 RDMA、GPUDirect、拥塞控制、虚拟化和各种卸载。ConnectX-7 可服务 400Gb/s 级 InfiniBand/Ethernet，ConnectX-8 面向 800Gb/s 级 Ethernet/AI fabric；具体端口组合、PCIe 接口和模式依板卡 SKU。[NP51][NP52]
+
+#### 6.1 GPU:NIC 比例
+
+若多张 GPU 共享一个 NIC，上行可能成为 oversubscription；增加 NIC 只有在 PCIe lanes、CPU/Root Complex、交换端口和 NCCL rail 使用都匹配时才有收益。GB300 NVL72 参考架构强调每托盘多个 ConnectX-8 与 GPU 平衡配置。[NP41]
+
+#### 6.2 多 rail
+
+多 rail 可把不同 GPU/rank 映射到独立 NIC/leaf 平面，提升带宽和容错。设计要确保：物理平面真正独立；GPU 与其首选 HCA 拓扑接近；路由不会在 spine 意外汇合；NCCL 能选择全部目标接口。
+
+#### 6.3 固件与驱动
+
+HCA firmware、OFED/inbox driver、rdma-core、CUDA driver 与 NCCL 插件存在兼容关系。升级不应只换一个 RPM；应保存 PCI IDs、firmware、driver、OFED、kernel、GID 和功能开关，并运行 host/GPU memory RDMA 回归。[NP48]
+
+### 七、BlueField：基础设施卸载，不是“更快的 ConnectX”
+
+BlueField 把 ConnectX 网络能力与 Arm 核、内存和安全/存储软件结合为 DPU，可在独立控制域执行虚拟交换、存储、网络与安全服务。[NP53]
+
+在 GB300 NVL72 参考架构中，ConnectX-8 主要服务东西向 GPU 计算 fabric，BlueField-3 服务南北向客户/存储流量和基础设施卸载；这种分工避免计算集合通信与存储/租户控制相互干扰。[NP41]
+
+DPU 模式、NIC 模式和 embedded function ownership 会改变数据/控制路径。DPU 带来隔离与卸载，也引入独立 OS、BMC、固件、证书和升级面。排障必须同时检查 host 与 DPU 两侧，而不是把它当透明网卡。
+
+### 八、GPUDirect RDMA 的完整生命周期
+
+1. 应用/通信库在 GPU 上分配 buffer。
+2. CUDA driver 以受支持机制暴露/固定相关 GPU 页面。
+3. HCA driver/peer-memory 或 DMA-BUF 路径建立 DMA 映射和 key。
+4. 通信库缓存注册，创建 QP/CQ 并交换远端地址/key。
+5. GPU kernel 与 HCA DMA 通过正确同步顺序交接 buffer。
+6. HCA 经 PCIe 读取/写入显存并通过 fabric 传输。
+7. CQ/事件表明完成，后续 GPU 工作在可见性成立后启动。
+8. buffer 生命周期结束时撤销注册和映射。[NP35][NP46][NP63]
+
+任何一步回退都可能变成 host staging；任何同步遗漏都可能产生罕见数据错误。仅看 GPU 利用率无法证明路径正确。
+
+### 九、RoCE 部署清单
+
+#### 9.1 地址与接口
+
+- 确认每个 HCA port 的 netdev、PCI BDF、GID index/type、VLAN 和 IP。
+- 确认 NCCL/UCX 选择的接口，不把管理网或容器 veth 误选为数据网。
+- 多 rail 的 subnet、路由与 MTU 一致，端到端测试而非只检查本机。[NP49][NP57]
+
+#### 9.2 MTU
+
+主机、VLAN、leaf、spine 和对端的 MTU 必须一致。大 MTU 可降低包率/头开销，但错误配置会造成隐蔽丢包或 path MTU 问题。用实际 RDMA 和 IP 工具分别验证，因为普通 ping 成功不代表 RDMA path 正确。
+
+#### 9.3 PFC/ECN/QoS
+
+- 为 RDMA 映射明确 priority/traffic class；
+- 端口、交换和主机的 trust/remark 规则一致；
+- 以 buffer/RTT/速率计算 ECN/PFC 阈值，再用 incast 压测修正；
+- 监控 ECN marks、CNP、PFC pause、discard、WRED 和队列水位；
+- 为控制、存储和普通 TCP 保留独立资源，防止饿死。
+
+#### 9.4 路由与熵
+
+ECMP hash 若只有少量大流，可能把多条流压在同一路径；自适应路由、packet spraying/flowlet 等能力需端到端支持与次序保证。应按 NCCL 实际 QP/连接模式测试，而不是用大量独立 iperf 流掩盖热点。
+
+### 十、InfiniBand 部署清单
+
+- 配置主/备 Subnet Manager 与确定的 priority/切换流程。
+- 核对 P_Key、partition、service level、virtual lane 与租户策略。
+- 检查 LID/GID、路由表、adaptive routing 与 fabric 拓扑。
+- 监控 symbol/receive errors、link recovery、VL15 drops、拥塞和热点。
+- SHARP 需单独验证 manager/daemon、树、资源配额和 NCCL/SHARP 插件状态。[NP50][NP54]
+
+### 十一、性能测试阶梯
+
+不要直接从 link up 跳到 1,000 GPU 训练。按以下阶梯定位：
+
+1. 单端口 link/firmware/PCIe 状态。
+2. 主机内存 `ib_write_bw`/`ib_read_bw`：单向、双向、小消息、消息率。
+3. GPU 内存 RDMA 微基准：验证 GPUDirect 路径与 host memory 对照。
+4. 同 leaf 两节点、跨 spine 两节点：识别 fabric hop 影响。
+5. 多对一 incast、一对多、all-to-all：验证拥塞控制。
+6. 单机柜/单 rail NCCL，再多 rail、多机柜。
+7. 真实模型，叠加 checkpoint/数据加载与多租户背景流量。
+8. 长时间 soak 与故障注入：拔链路、降速、重启交换/HCA、暂停 rank。
+
+每步保存吞吐分布、P50/P99 延迟、CPU、PCIe、GPU、端口 counter、PFC/ECN、重传与错误；只保存一个平均 GB/s 无法定位回归。
+
+### 十二、典型故障矩阵
+
+| 症状 | 可能层 | 重点检查 |
+|---|---|---|
+| RDMA CM 连接失败 | 地址/GID/路由/防火墙 | GID type/index、VLAN、IP 路由、端口与 namespace |
+| host RDMA 快、GPU RDMA 慢 | GPUDirect/PCIe/拓扑 | peer-memory/DMA-BUF、ACS/IOMMU、GPU-HCA affinity [NP46][NP63] |
+| 单对快、多对慢 | 交换拥塞/oversubscription | ECN/PFC、队列、ECMP、spine 上联 |
+| 小消息差 | QP/CQ/CPU/doorbell | CPU 绑核、polling、inline、CQ moderation、PCIe latency |
+| 一条 rail 闲置 | 接口选择/拓扑 | NCCL socket/HCA filter、rank-to-NIC、路由 |
+| RoCE 偶发长尾 | PFC/丢包/路径热点 | pause storm、CNP/ECN、discard、hash collision |
+| IB link active 但作业挂 | SM/partition/QP/retry | P_Key、路由、QP 状态、timeout/retry、NCCL RAS |
+| DPU 路径不通 | BlueField mode/control plane | host PF/VF、ECPF ownership、OVS/representor、DPU OS/BMC |
+| NCCL 选错网 | 自动发现/容器接口 | `NCCL_DEBUG=INFO`、接口过滤、`/sys` mount [NP57][NP58] |
+
+### 十三、可观测性
+
+#### 13.1 主机/HCA
+
+收集 PCIe link、firmware、port state、GID、QP/CQ 错误、RDMA hardware counters、温度和 reset。计数器必须按速率归一，并在作业开始/结束取差值。
+
+#### 13.2 交换 fabric
+
+收集端口利用、队列深度、discard、ECN mark、PFC pause、buffer、路由变化、光功率和 FEC/error。将端口映射回机柜、托盘、HCA、rail 和作业。
+
+#### 13.3 GPU/NCCL
+
+收集 GPU/NVLink health、NCCL transport/algorithm、communicator 状态和 RAS。网络正常而某个 rank 没进入同一 collective，也会表现成通信挂起；NCCL RAS 能帮助识别 operation count 不一致或不响应进程。[NP59]
+
+#### 13.4 关联
+
+所有 BMC、DPU、交换、主机和调度器必须时间同步。最有价值的视图不是一张网络总图，而是“job → rank → GPU → HCA → switch port → path”的可查询映射。
+
+### 十四、安全与多租户
+
+RDMA 通过 key/PD 和 IOMMU 保护直接内存访问，但配置错误影响严重。多租户环境应限制 RDMA device/VF、MR pin 额度、P_Key/VLAN/VRF、QoS、DPU policy 与容器 capabilities；固件和驱动更新纳入供应链安全。
+
+BlueField 可把虚拟交换、安全和存储控制放入独立 DPU 域，但也必须保护 DPU OS、BMC、证书、管理 API 与恢复镜像。[NP53]
+
+调试时临时放宽 memlock、privileged、hostNetwork 或设备权限，不应直接成为生产模板。应找出最小能力集并在恢复后验证隔离。
+
+### 十五、架构决策建议
+
+- 新建专用超大 AI/HPC 集群、团队熟悉 IB、需要成熟在网归约：优先评估 InfiniBand。
+- 已有强 Ethernet 自动化、希望 IP 统一、能持续运营 QoS/拥塞：评估 RoCE/Spectrum-X 类设计。
+- 无论选择哪种 fabric，都为管理、计算、存储建立明确平面，不把“融合”理解为无隔离地共用队列。
+- HCA/NIC 数按 GPU 通信字节和并行策略规划，不按机柜可插槽数规划。
+- 采购前用目标 NCCL 消息模式、规模和故障注入做 proof of concept。
+
+### 十六、结论
+
+RDMA 的价值是让 HCA 直接执行受保护内存间的数据移动，InfiniBand 和 RoCE 则提供两套不同的 fabric 实现与运维模型。ConnectX 负责高性能计算端点，BlueField 承担更完整的基础设施卸载，GPUDirect 把 GPU 显存接入 DMA 路径。真正可扩展的 GPU 集群，需要把 QP/MR 语义、PCIe 拓扑、拥塞控制、交换路由、NCCL 行为和故障可观测性一起设计。
+
+
+---
+
+## NCCL 端到端指南：集合通信、拓扑选择、性能、RAS 与排障
+
+> 快照日期：2026-08-04。NCCL 是面向 NVIDIA GPU 的拓扑感知集合通信库，不是训练框架、作业调度器或通用网络管理器。本文以当前官方文档为准；算法、协议、环境变量和默认值会随 NCCL 版本变化，生产环境应固定版本并重新基准。[NP55]
+
+### 一、NCCL 在软件栈中的位置
+
+```text
+PyTorch / JAX / TensorFlow / MPI 应用
+            │
+      distributed runtime
+            │
+        NCCL communicator
+       ┌────┼───────────────┐
+       │    │               │
+    P2P/SHM NVLink/PCIe   NET plugin
+                          │
+                   IB verbs / sockets
+                          │
+                 ConnectX + fabric
+```
+
+框架决定模型如何做数据并行、张量并行、流水线或专家并行；NCCL 实现这些策略所需的 collectives/P2P。NCCL 会发现 GPU、PCIe、NVLink/NVSwitch、NIC 和网络拓扑并选择 transport/算法，但它不知道模型语义，也无法替框架修正不一致的 collective 调用顺序。[NP55][NP58]
+
+### 二、Communicator 与 rank
+
+communicator 定义一组 rank 及其通信上下文。每个 rank 通常映射一个 GPU/进程，但也可有单进程多 GPU、多线程或多 communicator。所有 rank 必须以兼容顺序、数据类型和 count 调用 collective，否则可能挂起或数据错误。[NP61][NP64]
+
+典型初始化包括生成/传播 `ncclUniqueId`、调用 `ncclCommInitRank` 或可扩展初始化 API、绑定正确 CUDA device/stream，然后运行 collectives。初始化本身需要 bootstrap/OOB 网络交换拓扑和连接信息；主数据面可走 RDMA，而 bootstrap 仍可能走 TCP。[NP55][NP59]
+
+#### 2.1 Group semantics
+
+`ncclGroupStart/End` 可把多个 NCCL 调用成组提交，常用于单线程管理多 GPU、P2P 批量操作和避免逐个调用的依赖问题。Group 不是一个全局 barrier，也不自动保证任意 stream 间顺序；仍要遵守 API 和 CUDA stream 语义。[NP64]
+
+#### 2.2 生命周期
+
+正常流程包括初始化、通信、finalize/destroy；出现异步错误或 rank 失联时可能需要 abort。多 communicator 并发必须保持一致的启动顺序/依赖，防止跨 communicator 循环等待。[NP61]
+
+### 三、集合通信语义
+
+#### 3.1 AllReduce
+
+每个 rank 提供输入，所有 rank 得到归约结果。数据并行梯度同步最常见。语义上可理解为 Reduce + Broadcast，但实现会采用 ring/tree/NVLS 等更高效算法。[NP56]
+
+#### 3.2 ReduceScatter
+
+先归约，再把结果等分到各 rank。FSDP/ZeRO 和分片梯度常用；与 AllGather 配对可避免所有 rank 始终保存完整张量。[NP56]
+
+#### 3.3 AllGather
+
+每个 rank 提供一段，所有 rank 得到按 rank 拼接的完整结果。参数/激活分片恢复常用，内存峰值与通信字节都需纳入模型。[NP56]
+
+#### 3.4 Broadcast 与 Reduce
+
+Broadcast 将 root buffer 发给所有 rank；Reduce 把所有输入归约到 root。初始化权重、指标聚合或特定算法使用。[NP56]
+
+#### 3.5 AllToAll
+
+每个 rank 向所有 rank 发送不同分片。Mixture-of-Experts token dispatch 是典型场景。All-to-all 容易暴露交换 fabric 的双向带宽、路径热点和小消息开销，不能用 AllReduce 成绩替代。[NP56]
+
+#### 3.6 Send/Recv
+
+NCCL P2P send/recv 可表达流水线 stage、halo exchange 和不规则模式。匹配顺序、group、stream 和 peer 拓扑必须正确。[NP64]
+
+### 四、通信字节不是张量大小
+
+集合算法会让数据经过多步。以 N rank ring AllReduce 为例，可粗略分为 ReduceScatter + AllGather，每 rank 发送/接收约 `2 × (N-1)/N × S` 字节，其中 S 是 payload 大小；算法 bus bandwidth 会用归一化因子把观察到的 payload 吞吐折算为 fabric 负载。[NP60]
+
+因此：
+
+- `algbw` 描述 API payload/时间；
+- `busbw` 是按 collective 模型归一后的总线带宽指标；
+- NIC 端口 GB/s 是线上的物理/协议吞吐；
+- NVLink 每 GPU 聚合双向带宽又是另一口径。
+
+四者不能直接相等。评估时同时保存算法带宽、bus bandwidth、端口计数器和消息大小。[NP60]
+
+### 五、拓扑发现与 transport
+
+NCCL 通过 `/sys`、CUDA、NVML/驱动信息等发现 PCIe、NUMA、NVLink 和 NIC。容器或 VM 若暴露虚假/不完整 `/sys`，NCCL 可能选择次优路径。[NP58][NP63]
+
+#### 5.1 本机 P2P
+
+GPU 间可直接 P2P 时，NCCL 优先利用 NVLink 或允许 peer access 的 PCIe。路径是否存在可用 `nvidia-smi topo -p2p` 和 CUDA P2P 测试验证；ACS 等可让 PCIe P2P 失败或绕行。[NP63]
+
+#### 5.2 Shared Memory
+
+当直接 P2P 不可用或拓扑不适合，NCCL 可通过 host shared memory 交换本机数据。容器的 `/dev/shm` 大小、IPC namespace、memlock 与 NUMA 会影响初始化和性能。[NP58]
+
+#### 5.3 Network
+
+跨节点由 NET transport 处理，可使用 IB/RoCE 相关插件或 sockets。选择的 HCA、GID、接口、rail、GPUDirect 等可从 `NCCL_DEBUG=INFO`/子系统日志观察；需要区分租户或流量等级时，communicator 的 QoS/traffic class 也必须与 fabric 配置共同验证。[NP57][NP58][NP62]
+
+#### 5.4 GPUDirect RDMA
+
+若 GPU/HCA/驱动/拓扑满足条件，NCCL 可让 HCA 直接访问 GPU buffer；当前官方故障指南还说明可通过新内核与开源 NVIDIA GPU driver 的 DMA-BUF 路径启用 GDRDMA。若不满足，可能经 host memory staging。[NP63]
+
+### 六、算法与协议：不要把内部名当固定合同
+
+NCCL 会按拓扑、rank 数、消息尺寸和硬件选择算法/协议。环境变量可限制选择，但内部启发式和可用项随版本变化。[NP57]
+
+#### 6.1 Ring
+
+Ring 让每个 rank 只与前后邻居交换分片，带宽利用率高，步数随 rank 增长。大消息常表现好；延迟敏感小消息可能受多步影响。
+
+#### 6.2 Tree
+
+Tree 降低传播步数，适合小/中消息或跨多层拓扑；不同上/下行阶段和链路可能影响满带宽能力。
+
+#### 6.3 NVLS
+
+在支持的 NVLink Switch 系统上，NVLS/NVLink SHARP 类路径可利用交换域的归约能力，减少端点重复传输。是否可用取决于 GPU/NVSwitch、驱动、NCCL 与 fabric 配置，不应通过变量名推断已启用。[NP10][NP57]
+
+#### 6.4 CollNet/SHARP
+
+跨节点在网归约可能借助 CollNet/SHARP 和相应网络插件。需要受支持 fabric、服务与资源，且算法/消息类型有边界。[NP54][NP57]
+
+#### 6.5 Simple、LL、LL128
+
+这些协议在带宽、延迟、buffer 与 GPU 执行资源之间取不同平衡。一般不能把某个协议永久写死为“最快”；应让自动选择工作，仅在复现实验中限制协议并记录 NCCL 版本。[NP57]
+
+### 七、Channel、CTA 与 GPU 执行资源
+
+NCCL 把通信拆为 channel，并在 GPU 上运行 kernel/CTA 搬运、归约和协调。更多 channel 可提高并行注入，但会占用更多 GPU 执行资源和 buffer；过少可能喂不满链路，过多可能与计算 kernel 争用 SM/调度。
+
+通信计算重叠不是免费。即使 DMA/NIC 搬数据，NCCL kernel、memory load/store 和同步仍占用 GPU/HBM/NVLink。目标是让关键路径更短，而不是追求 profiler 上 100% 同时重叠。
+
+### 八、框架并行策略与 NCCL 图形
+
+| 并行策略 | 主要 collective | 典型消息特征 | 瓶颈倾向 |
+|---|---|---|---|
+| Data Parallel / DDP | 梯度 AllReduce | 多个 bucket，中到大消息 | 反向传播重叠、跨节点带宽 |
+| FSDP / ZeRO | ReduceScatter + AllGather | 层级/参数分片，频繁 | 延迟、prefetch、显存峰值 |
+| Tensor Parallel | AllReduce/AllGather/ReduceScatter | 每层高频 | 节点内 NVLink、拓扑局部性 |
+| Pipeline Parallel | Send/Recv | 相邻 stage、microbatch | 气泡、stage 平衡、P2P 延迟 |
+| Expert Parallel | AllToAll | 不均匀 token dispatch | 全局交换、热点、尾延迟 |
+| Sequence/Context Parallel | AllGather/ReduceScatter/AllToAll | 长上下文相关 | 带宽与实现选择 |
+
+拓扑感知的作业放置应让高频 tensor parallel group 优先位于同一 NVLink/NVSwitch 域，数据并行 group 跨机柜。若映射相反，框架虽然能运行，却把每层通信放到最慢 fabric。
+
+### 九、分层集合通信
+
+大集群通常具有多层带宽：同 GPU/HBM、同托盘/节点 NVLink、同 NVL72 域、跨柜同 rail、跨 SU。高效 NCCL 会尽量在快层做局部归约，再跨慢层交换，最后分发。
+
+GB200/GB300 NVL72 的 72 GPU 是机柜 L1 NVLink 域；跨机柜通信进入 ConnectX/InfiniBand 或 RoCE fabric。[NP39][NP41] 作业调度器应把 communicator placement、rail 和机柜边界写入资源模型，不能只分配任意 72 个空闲 GPU。
+
+### 十、初始化、异步错误与容错
+
+NCCL 操作对 CUDA stream 是异步的。API 返回成功可能只表示工作已入队；网络/peer 错误稍后通过 communicator async error 或 CUDA 执行暴露。应用应按官方生命周期查询错误，并在不可恢复时协调 abort，避免部分 rank 继续等待。[NP61]
+
+#### 10.1 timeout 在哪一层
+
+训练框架 process group timeout、NCCL 内部操作、IB QP timeout/retry、TCP bootstrap timeout、调度器健康检查和 NCCL RAS timeout 是不同层。盲目把所有 timeout 调大只会延后故障暴露。
+
+#### 10.2 communicator shrink/grow
+
+当前 NCCL 用户指南包含 communicator shrink/grow 与 fault tolerance 能力，但框架是否使用、哪些失败可恢复、模型状态如何重分片仍取决于上层。库能重建 communicator 不等于训练自动从任意 rank 丢失继续。[NP61]
+
+### 十一、NCCL RAS
+
+NCCL 2.24 起提供低开销 RAS 子系统，初始化时每进程启动 RAS thread，通过 bootstrap/OOB TCP 网络交换健康信息；默认可在 localhost 的 28028 端口被 `ncclras` 查询。它可显示作业、进程、GPU、communicator 和异常状态，帮助识别无响应进程、collective count 不一致和不完整信息。[NP59]
+
+NCCL 2.29 起文档提供监控模式，能持续输出 peer/lifecycle 事件。RAS 流量通常不与主 RDMA 数据面相同，因此“RAS 可查询”不证明 RDMA fabric 健康，反过来 RDMA 正常也不保证所有 rank 的 collective 顺序一致。[NP59]
+
+#### 11.1 如何读 MISMATCH
+
+若 rank 的 collective operation count 相差一小步且继续增长，可能只是查询瞬间的进度差；若多次查询不变化，才更像某些 rank 卡住或调用序列分叉。应把 RAS 快照与框架 stack、GPU kernel、网络计数器和调度事件关联。
+
+#### 11.2 安全
+
+RAS 监听地址、端口和输出包含主机/进程/设备信息。生产环境应限制访问范围，不把诊断端口暴露到租户或公网；监控系统只采集必要字段并保护日志。
+
+### 十二、nccl-tests：怎样测才不自欺
+
+官方 `nccl-tests` 覆盖 AllReduce、AllGather、ReduceScatter、Broadcast、Reduce、AllToAll、SendRecv 等测试，并输出时间、`algbw`、`busbw` 和错误计数。[NP60]
+
+#### 12.1 最小矩阵
+
+对每个目标拓扑至少测试：
+
+- 1 GPU（基线/调用开销）；
+- 2 GPU 每一类拓扑距离；
+- 单节点全部 GPU；
+- 两节点单 rail；
+- 两节点多 rail；
+- 单机柜/NVL72；
+- 跨机柜、跨 leaf/spine；
+- 全目标规模。
+
+消息尺寸采用对数范围覆盖框架 bucket/层实际大小，不只测试最大 buffer。AllReduce 好不代表 AllToAll 好，二者都要测。
+
+#### 12.2 进程与 GPU 映射
+
+记录 MPI/Slurm launcher、每节点 rank、GPU visibility、CPU affinity、HCA affinity 和环境变量。单进程多 GPU 与每 GPU 单进程的初始化/CPU 路径不同，不能混成同一历史基线。
+
+#### 12.3 迭代与稳态
+
+预热后统计多次迭代，保存分布而非单个最好值。大集群要观察最慢 rank 和重复性；平均吞吐掩盖一个 outlier 时，真实同步训练仍由最慢者决定。
+
+#### 12.4 正确性
+
+不要关闭数据校验只追带宽。长时间 soak、不同数据类型/操作符和错误注入有助发现偶发链路、同步或硬件问题。[NP60]
+
+### 十三、分层排障流程
+
+#### 第 0 层：冻结证据
+
+保存作业 ID、节点/rank/GPU 映射、容器、驱动、CUDA、NCCL、固件、环境变量、拓扑、日志时间线。先保留现场，再重启。
+
+#### 第 1 层：调用一致性
+
+确认所有 rank 进入相同 communicator、collective 类型、count、datatype、root 与顺序。使用框架 distributed debug、NCCL RAS operation count 和进程 stack。[NP59][NP64]
+
+#### 第 2 层：GPU 与 stream
+
+检查 CUDA error、Xid、ECC、kernel hang、错误 device/stream、buffer 生命周期。一个 rank 的前序 kernel 失败会让其他 rank 看起来像网络挂起。
+
+#### 第 3 层：本机 P2P/SHM
+
+运行 P2P matrix/bandwidth，检查 NVLink、PCIe、ACS、`/dev/shm`、IPC、NUMA 和容器 `/sys`。[NP58][NP63]
+
+#### 第 4 层：HCA 与 GPUDirect
+
+检查端口/GID、GPU-HCA 拓扑、PCIe 链宽、peer-memory/DMA-BUF、memlock、RDMA host/GPU memory 微基准。
+
+#### 第 5 层：fabric
+
+检查 link/FEC/error、ECN/PFC/丢包、IB routing/partition、oversubscription、rail 不均和热点。用两节点、同 leaf、跨 spine逐级扩大。
+
+#### 第 6 层：算法/协议假设
+
+只有前五层正常后，才通过临时限制算法、协议、channel 或接口做 A/B。任何变量变化都记录 NCCL 版本、消息尺寸和拓扑，定位结束后恢复默认。[NP57]
+
+#### 第 7 层：应用重叠与负载
+
+若 nccl-tests 正常而训练慢，检查 bucket、并行 group、计算不均、数据加载、checkpoint、CPU 线程、GPU 频率和通信是否落在关键路径。
+
+### 十四、环境变量治理
+
+NCCL 官方文档列出大量环境变量，覆盖 debug、socket/IB 接口、P2P/GDR、算法、协议、channel、buffer、QoS 和 RAS。[NP57]
+
+应把变量分三类：
+
+1. **生产固定项**：经验证且有明确环境原因，例如接口白名单或受控 QoS。
+2. **诊断项**：debug 日志、临时禁用某 transport、限制算法做 A/B；工单关闭即移除。
+3. **危险遗留项**：从论坛复制但无版本/原因的强制配置，应清理。
+
+每个生产变量记录 owner、适用 NCCL 版本、平台、原因、基准证据、回滚和复审日期。容器镜像、Slurm 环境和用户 shell 三处重复定义会造成难以解释的优先级问题。
+
+### 十五、性能优化优先级
+
+1. **先修映射**：tensor parallel 留在最快 NVLink 域，rank 与 GPU/HCA/CPU NUMA 对齐。
+2. **再修消息图**：合理 bucket、融合小 collective、减少同步点，选择合适并行策略。
+3. **确保直达路径**：P2P/GDR 生效，PCIe 无降级，容器拓扑真实。
+4. **填满 fabric**：多 rail/接口均衡，交换无热点，拥塞控制稳定。
+5. **重叠关键路径**：预取/异步 collective，但监控 SM/HBM 争用。
+6. **最后调内部参数**：算法、协议、channel 只做有基准的版本特定优化。
+
+如果一开始就尝试几十个 `NCCL_*` 变量，通常是在用局部参数掩盖拓扑、映射或 fabric 问题。
+
+### 十六、验收门槛模板
+
+| 门槛 | 示例定义方式 | 注意 |
+|---|---|---|
+| 正确性 | 所有 datatype/op/collective error=0 | 覆盖长时间与边界尺寸 |
+| 链路健康 | 无未解释 PCIe/NVLink/HCA 错误 | 允许计数器需有基线 |
+| 带宽 | 同拓扑节点达到基线的某百分位 | 使用 P10/P50，不只最佳值 |
+| 对称性 | 最慢 rank 与中位差在阈值内 | 同时看端口和 GPU |
+| 稳定性 | N 小时 soak 无 hang/reset | 包含背景存储/多租户流量 |
+| 故障检测 | 注入 rank/链路故障在目标时间内告警 | RAS + 调度器 + fabric 联动 |
+| 可恢复性 | checkpoint/restart 或作业重排达到 RTO | NCCL 本身不保存模型状态 |
+
+具体百分比应由该平台健康验收结果建立，而不是跨硬件照搬网上阈值。
+
+### 十七、常见误解
+
+- “NCCL 是 NVIDIA 的 MPI”：不准确。NCCL 专注 GPU collectives/P2P，可与 MPI 配合，但不提供完整 MPI 语义。[NP55]
+- “NCCL 测试快，训练一定快”：错误。框架并行图、bucket、负载均衡和计算重叠可能是主因。
+- “AllReduce busbw 等于网卡线速”：错误。busbw 是 collective 归一化指标。[NP60]
+- “有 NVLink 就不会走 PCIe/网络”：错误。不同 peer、控制/I/O 和跨域路径仍使用 PCIe/NIC。
+- “NCCL_DEBUG=INFO 会自动修复”：错误。它提供证据，也可能产生大量日志。
+- “超时就是网络坏”：错误。collective 次序分叉、GPU kernel 失败、rank 被调度暂停都可造成等待。[NP59]
+- “强制某算法永久最快”：错误。启发式、拓扑和版本会变化。[NP57]
+- “RAS 能自动恢复训练”：错误。RAS 提供观察与诊断，上层负责恢复语义。[NP59]
+
+### 十八、结论
+
+NCCL 的性能来自四件事同时正确：上层发出合适的 collective 图，rank 被放到合适的 GPU/NIC 拓扑，P2P/GPUDirect 选择了真正的直接路径，底层 NVLink/PCIe/RDMA fabric 健康且无热点。排障也应沿这四层逐级缩小，而不是把所有挂起归因于网络或用环境变量碰运气。NCCL RAS 与 `nccl-tests` 为证据链提供了关键入口，但最终验收仍必须回到真实模型和故障恢复目标。
 
 
 ---
@@ -15963,6 +17457,415 @@ Playbook 是参考和起步路径，证明某组合在特定版本有指导。�
 2. 手册中的默认判据优先采用“基线无新增错误、结果可重复、无非预期重启/掉盘/OOM”等相对门槛；没有官方下限时不虚构固定吞吐。
 3. 需要改变供电、断链、满盘、写盘、固件、安全启动或恢复介质的实验，必须在可丢弃数据、维护窗口和现场监护条件下执行。
 4. USB-IF、ECMA、NVM Express 的正式合规/声明需要合格设备与方法；本手册中的低成本筛查不能冒充认证。
+
+
+### NVIDIA GPU 平台专题来源台账
+
+> 访问日期：2026-08-04（Asia/Shanghai）<br>
+> 本账本服务于 GPU 架构、规格、内存、机柜、PCIe/NVLink、RDMA 与 NCCL 七篇专题。正文以 `[NPxx]` 引用。除 PCIe、CXL 等开放标准的规范组织外，产品参数和实现行为优先采用 NVIDIA 官方文档；新闻稿中的未来时间表与性能倍数只按厂商声明处理。
+
+#### 证据等级与使用规则
+
+- **A1**：官方编程指南、架构白皮书、用户指南、数据表、规范组织资料；可支持明确机制和规格。
+- **A2**：官方技术博客、参考架构、产品页；可解释设计与部署口径，营销性倍数不作为独立实测。
+- **A3**：官方新闻稿与路线图；只支持“厂商在该日期披露了什么”，不证明尚未交付产品的最终规格。
+- **A4**：NVIDIA 官方开源仓库；适合支持工具用法、测试指标和实现入口，具体发行版仍应对照 Release Notes。
+
+#### 架构与兼容性
+
+##### [NP01] CUDA Toolkit、驱动与 GPU 架构矩阵
+
+- URL：https://docs.nvidia.com/datacenter/tesla/drivers/latest/cuda-toolkit-driver-and-architecture-matrix.html
+- 等级：A1
+- 支持：Fermi 至 Blackwell 的 Compute Capability、CUDA 工具链支持边界和驱动分支寿命。
+
+##### [NP02] CUDA Programming Guide：Compute Capabilities
+
+- URL：https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html
+- 等级：A1
+- 支持：Compute Capability 的定义、架构/家族特定目标与后缀；CC 不等于 CUDA 版本。
+
+##### [NP03] NVIDIA Fermi Compute Architecture Whitepaper
+
+- URL：https://images.nvidia.com/aem-dam/en-zz/Solutions/about-us/documents/Fermi_Compute_Architecture_Whitepaper.pdf
+- 等级：A1
+- 支持：Fermi SM、统一 L2、ECC、GigaThread 与并发内核等代际特征。
+
+##### [NP04] NVIDIA Kepler GK110 Architecture Whitepaper
+
+- URL：https://www.nvidia.com/content/PDF/kepler/NVIDIA-Kepler-GK110-Architecture-Whitepaper.pdf
+- 等级：A1
+- 支持：Kepler SMX、Hyper-Q、Dynamic Parallelism 与功耗效率方向。
+
+##### [NP05] NVIDIA Maxwell GM204 Architecture Whitepaper
+
+- URL：https://international.download.nvidia.com/geforce-com/international/pdfs/GeForce_GTX_980_Whitepaper_FINAL.PDF
+- 等级：A1
+- 支持：Maxwell SMM 的分区、调度与能效变化；该白皮书是 GM204 图形产品口径。
+
+##### [NP06] NVIDIA Tesla P100 / Pascal GP100 Whitepaper
+
+- URL：https://images.nvidia.com/content/pdf/tesla/whitepaper/pascal-architecture-whitepaper.pdf
+- 等级：A1
+- 支持：GP100、HBM2、第一代 NVLink、统一内存寻址与 FP16。
+
+##### [NP07] NVIDIA Tesla V100 / Volta Architecture Whitepaper
+
+- URL：https://images.nvidia.com/content/volta-architecture/pdf/volta-architecture-whitepaper.pdf
+- 等级：A1
+- 支持：Volta Tensor Core、独立线程调度、HBM2 与第二代 NVLink。
+
+##### [NP08] NVIDIA Turing GPU Architecture Whitepaper
+
+- URL：https://images.nvidia.com/aem-dam/en-zz/Solutions/design-visualization/technologies/turing-architecture/NVIDIA-Turing-Architecture-Whitepaper.pdf
+- 等级：A1
+- 支持：Turing RT Core、Tensor Core、INT/FP 并发与缓存层级变化。
+
+##### [NP09] NVIDIA A100 Tensor Core GPU Architecture Whitepaper
+
+- URL：https://images.nvidia.com/aem-dam/en-zz/Solutions/data-center/nvidia-ampere-architecture-whitepaper.pdf
+- 等级：A1
+- 支持：Ampere TF32、结构化稀疏、第三代 Tensor Core、MIG、HBM2e 与 NVLink 3。
+
+##### [NP10] NVIDIA H100 Tensor Core GPU Architecture Whitepaper
+
+- URL：https://resources.nvidia.com/en-us-tensor-core/nvidia-h100-tensor-core-gpu-architecture
+- 等级：A1
+- 支持：Hopper Transformer Engine、FP8、DPX、TMA、Thread Block Cluster、MIG 与 NVLink 4。
+
+##### [NP11] NVIDIA Blackwell Architecture
+
+- URL：https://www.nvidia.com/en-us/data-center/technologies/blackwell-architecture/
+- 等级：A2
+- 支持：第二代 Transformer Engine、第五代 NVLink、RAS、机密计算和 Blackwell 家族级能力。
+
+##### [NP12] NVIDIA Rubin Platform Announcement
+
+- URL：https://nvidianews.nvidia.com/news/rubin-platform-ai-supercomputer
+- 等级：A3
+- 支持：Vera CPU、Rubin GPU、NVLink 6、ConnectX-9、BlueField-4、Spectrum-6 的平台级披露与 NVIDIA 公布的时间表。
+
+##### [NP13] CUDA Programming Guide：Introduction
+
+- URL：https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/introduction.html
+- 等级：A1
+- 支持：CUDA 于 2006 年推出及 CUDA 编程模型的基本定位。
+
+#### 代表产品规格
+
+##### [NP14] Tesla K40 GPU Accelerator Board Specification
+
+- URL：https://www.nvidia.com/content/PDF/kepler/Tesla-K40-Active-Board-Spec-BD-06949-001_v03.pdf
+- 等级：A1
+- 支持：K40 板卡、显存、带宽、功耗与接口规格。
+
+##### [NP15] Tesla P100 Data Sheet
+
+- URL：https://images.nvidia.com/content/tesla/pdf/nvidia-tesla-p100-datasheet.pdf
+- 等级：A1
+- 支持：P100 PCIe/SXM2 的显存、带宽、精度与互连规格差异。
+
+##### [NP16] Tesla V100 Data Sheet
+
+- URL：https://images.nvidia.com/content/technologies/volta/pdf/tesla-v100-datasheet-letter-fnl-web.pdf
+- 等级：A1
+- 支持：V100 PCIe/SXM2 的 HBM2、Tensor 性能、NVLink 与功耗。
+
+##### [NP17] NVIDIA T4 Data Sheet
+
+- URL：https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/tesla-t4/t4-tensor-core-product-brief.pdf
+- 等级：A1
+- 支持：T4 的 16GB GDDR6、70W、PCIe 与推理精度能力。
+
+##### [NP18] NVIDIA A100 Tensor Core GPU Data Sheet
+
+- URL：https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/nvidia-a100-datasheet-nvidia-us-2188504-web.pdf
+- 等级：A1
+- 支持：A100 40GB/80GB、PCIe/SXM、HBM2e、MIG、NVLink 与功耗口径。
+
+##### [NP19] NVIDIA H100 Tensor Core GPU Data Sheet
+
+- URL：https://resources.nvidia.com/en-us-tensor-core/nvidia-h100-datasheet
+- 等级：A1
+- 支持：H100 PCIe/SXM/NVL 的 HBM、带宽、功耗、NVLink 与精度规格。
+
+##### [NP20] NVIDIA H200 Tensor Core GPU
+
+- URL：https://www.nvidia.com/en-us/data-center/h200/
+- 等级：A1
+- 支持：H200 141GB HBM3e、4.8TB/s 级带宽及 HGX/DGX 形态。
+
+##### [NP21] NVIDIA Blackwell GPU / B200
+
+- URL：https://www.nvidia.com/en-us/data-center/technologies/blackwell-architecture/
+- 等级：A2
+- 支持：B200 家族能力、第五代 NVLink、Transformer Engine 与数据中心系统语境。
+
+##### [NP22] NVIDIA Blackwell Ultra / B300
+
+- URL：https://www.nvidia.com/en-us/data-center/technologies/blackwell-ultra/
+- 等级：A2
+- 支持：B300/Blackwell Ultra 的公开显存与推理精度方向；动态产品规格需按访问日期理解。
+
+##### [NP23] NVIDIA DGX Spark Hardware Overview
+
+- URL：https://docs.nvidia.com/dgx/dgx-spark/hardware.html
+- 等级：A1
+- 支持：GB10 的 CPU/GPU、128GB LPDDR5x 一致性统一内存、带宽、端口和功耗。
+
+##### [NP24] Data Center GPU Line Card
+
+- URL：https://resources.nvidia.com/en-us-data-center-overview/data-center-gpu-line-card
+- 等级：A1
+- 支持：现售数据中心 GPU 的形态、容量与定位交叉核验。
+
+#### 内存、互连与数据路径
+
+##### [NP25] CUDA Programming Guide：Memory Spaces
+
+- URL：https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/memory-spaces.html
+- 等级：A1
+- 支持：寄存器、local、shared、global、constant、texture 等 CUDA 内存空间与作用域。
+
+##### [NP26] CUDA C++ Best Practices Guide：Memory Optimizations
+
+- URL：https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html
+- 等级：A1
+- 支持：合并访问、共享内存、有效带宽、固定页内存与数据传输优化。
+
+##### [NP27] CUDA Programming Guide：Unified Memory
+
+- URL：https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/unified-memory.html
+- 等级：A1
+- 支持：托管内存、页迁移、按需访问、预取与超额订阅的语义。
+
+##### [NP28] Grace Hopper Superchip Architecture In-Depth
+
+- URL：https://developer.nvidia.com/blog/nvidia-grace-hopper-superchip-architecture-in-depth/
+- 等级：A2
+- 支持：NVLink-C2C、CPU/GPU 一致性内存、Hopper HBM 与 Grace LPDDR 的地址访问路径。
+
+##### [NP29] NVIDIA Multi-Instance GPU User Guide
+
+- URL：https://docs.nvidia.com/datacenter/tesla/mig-user-guide/index.html
+- 等级：A1
+- 支持：MIG 对计算、显存、缓存和带宽资源的隔离与受支持产品边界。
+
+##### [NP30] NVIDIA NVLink
+
+- URL：https://www.nvidia.com/en-us/data-center/nvlink/
+- 等级：A2
+- 支持：NVLink/NVSwitch 的代际定位、域规模和厂商带宽口径。
+
+##### [NP31] NVIDIA NVLink-C2C
+
+- URL：https://www.nvidia.com/en-us/data-center/nvlink-c2c/
+- 等级：A2
+- 支持：芯粒间/CPU-GPU 一致性互连及与 PCIe 的功能边界。
+
+##### [NP32] CUDA for Tegra：I/O Coherency and Unified Memory
+
+- URL：https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/index.html
+- 等级：A1
+- 支持：集成 GPU/SoC 上的一致性、缓存与内存类型注意事项；不能无条件外推到离散 GPU。
+
+##### [NP33] PCI Express Base Specification Overview
+
+- URL：https://pcisig.com/pci-express-6.0-specification
+- 等级：A1
+- 支持：PCIe 代际、链路与协议开销的规范组织口径。
+
+##### [NP34] Compute Express Link Specifications
+
+- URL：https://computeexpresslink.org/cxl-specification/
+- 等级：A1
+- 支持：CXL.io、CXL.cache、CXL.mem 的标准角色；不证明任一 NVIDIA 产品实现了全部协议。
+
+##### [NP35] NVIDIA GPUDirect RDMA Documentation
+
+- URL：https://docs.nvidia.com/cuda/gpudirect-rdma/index.html
+- 等级：A1
+- 支持：第三方 PCIe 设备直接访问 GPU 显存、内存注册、BAR、拓扑与同步语义。
+
+##### [NP36] NVIDIA GPUDirect Storage Overview Guide
+
+- URL：https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html
+- 等级：A1
+- 支持：存储到 GPU 的直接数据路径、cuFile、兼容路径与回退边界。
+
+##### [NP37] CUDA Runtime API：Peer Device Memory Access
+
+- URL：https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__PEER.html
+- 等级：A1
+- 支持：CUDA P2P 能力查询、启用、限制与错误语义。
+
+##### [NP38] NVIDIA System Management Interface Documentation
+
+- URL：https://docs.nvidia.com/deploy/nvidia-smi/index.html
+- 等级：A1
+- 支持：`nvidia-smi topo`、链路、设备状态与拓扑观测入口。
+
+#### 机柜与数据中心系统
+
+##### [NP39] NVIDIA DGX GB Rack Scale Systems User Guide：Hardware
+
+- URL：https://docs.nvidia.com/dgx/dgxgb200-user-guide/hardware.html
+- 等级：A1
+- 支持：GB200/GB300 NVL72 的计算托盘、NVLink 交换托盘、背板、供电、液冷、管理与托盘网络组成。
+
+##### [NP40] NVIDIA DGX GB Rack Scale Systems User Guide
+
+- URL：https://docs.nvidia.com/dgx/dgxgb200-user-guide/index.html
+- 等级：A1
+- 支持：单 NVL72 与八机柜 SuperPOD 的系统边界、运维和软件栈导航。
+
+##### [NP41] NVIDIA GB300 NVL72 Enterprise Reference Architecture：Components
+
+- URL：https://docs.nvidia.com/enterprise-reference-architectures/nvl72-ai-factory/latest/components.html
+- 等级：A2
+- 支持：GB300 NVL72 的机柜功耗、显存、ConnectX-8、BlueField-3、NVSwitch 和网络角色。
+
+##### [NP42] NVIDIA GB300 NVL72 Enterprise Reference Architecture：Logical Network
+
+- URL：https://docs.nvidia.com/enterprise-reference-architectures/nvl72-ai-factory/latest/network-logical-architecture.html
+- 等级：A2
+- 支持：东西向计算网、南北向客户/存储网、管理网与多平面设计。
+
+##### [NP43] NVIDIA DGX SuperPOD Reference Architecture
+
+- URL：https://docs.nvidia.com/dgx-superpod/reference-architecture-scalable-infrastructure-h100/latest/index.html
+- 等级：A2
+- 支持：传统 DGX/HGX 节点、计算 fabric、存储 fabric、管理网络与扩展单元设计。
+
+##### [NP44] NVIDIA Mission Control Systems Administration Guide
+
+- URL：https://docs.nvidia.com/mission-control/docs/systems-administration-guide/latest/overview.html
+- 等级：A1
+- 支持：DGX B200、GB200、GB300 的集群管理、控制平面与故障恢复范围。
+
+##### [NP45] NVIDIA Data Center GPU Manager Documentation
+
+- URL：https://docs.nvidia.com/datacenter/dcgm/latest/index.html
+- 等级：A1
+- 支持：GPU 健康、诊断、遥测、策略与集群观测能力。
+
+#### RDMA、InfiniBand、RoCE 与网络适配器
+
+##### [NP46] NVIDIA GPUDirect RDMA Design Considerations
+
+- URL：https://docs.nvidia.com/cuda/gpudirect-rdma/index.html#design-considerations
+- 等级：A1
+- 支持：PCIe 拓扑距离、IOMMU、内存钉住、同步和注册缓存等设计约束。
+
+##### [NP47] NVIDIA DOCA RDMA Programming Guide
+
+- URL：https://docs.nvidia.com/doca/archive/3-1-0/doca-rdma/index.html
+- 等级：A1
+- 支持：RDMA 资源、内存映射、连接、任务与完成语义。
+
+##### [NP48] NVIDIA MLNX_OFED Documentation
+
+- URL：https://docs.nvidia.com/networking/display/mlnxofedv24103250
+- 等级：A1
+- 支持：Verbs、RoCE、InfiniBand、驱动与用户态栈的官方实现入口。
+
+##### [NP49] NVIDIA RoCE Documentation
+
+- URL：https://docs.nvidia.com/networking/display/mlnxofedv24103250/rdma+over+converged+ethernet+(roce)
+- 等级：A1
+- 支持：RoCE v1/v2、GID、优先级、ECN/PFC 与配置观测。
+
+##### [NP50] NVIDIA InfiniBand Architecture Overview
+
+- URL：https://docs.nvidia.com/networking/display/ibdiagnetutilityv2250/infiniband+architecture+overview
+- 等级：A1
+- 支持：HCA、交换机、子网管理、LID/GID 与 InfiniBand fabric 基本角色。
+
+##### [NP51] NVIDIA ConnectX-7 SmartNIC
+
+- URL：https://www.nvidia.com/en-us/networking/ethernet/connectx-7/
+- 等级：A1
+- 支持：ConnectX-7 的 Ethernet/InfiniBand、速率、RDMA、GPUDirect 与卸载能力。
+
+##### [NP52] NVIDIA ConnectX-8 SuperNIC
+
+- URL：https://www.nvidia.com/en-us/networking/ethernet/connectx-8/
+- 等级：A1
+- 支持：ConnectX-8 的 800Gb/s 级网络、RoCE、GPUDirect、拥塞控制和遥测能力。
+
+##### [NP53] NVIDIA BlueField-3 DPU
+
+- URL：https://www.nvidia.com/en-us/networking/products/data-processing-unit/
+- 等级：A1
+- 支持：BlueField-3 的 DPU、网络/存储/安全卸载定位；与纯计算 HCA 的职责区分。
+
+##### [NP54] NVIDIA SHARP In-Network Computing
+
+- URL：https://docs.nvidia.com/networking/display/sharpv311
+- 等级：A1
+- 支持：聚合运算卸载、SHARP manager/daemon 与支持条件；不等同于任意 NCCL 作业自动启用。
+
+#### NCCL 与集合通信
+
+##### [NP55] NVIDIA NCCL Documentation
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/
+- 等级：A1
+- 支持：当前 NCCL 发行说明、安装指南和用户指南入口。
+
+##### [NP56] NCCL User Guide：Collective Operations
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html
+- 等级：A1
+- 支持：AllReduce、Broadcast、Reduce、AllGather、ReduceScatter、AlltoAll、Gather、Scatter 等语义。
+
+##### [NP57] NCCL User Guide：Environment Variables
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html
+- 等级：A1
+- 支持：网络、P2P、算法、协议、调试与 RAS 环境变量；版本适用性以当前文档为准。
+
+##### [NP58] NCCL User Guide：Troubleshooting
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html
+- 等级：A1
+- 支持：GPU Direct、ACS、ATS、共享内存、容器拓扑、网络选择与故障诊断。
+
+##### [NP59] NCCL User Guide：RAS
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html
+- 等级：A1
+- 支持：NCCL 2.24 起的 RAS 健康查询、默认地址、状态与异常解释；2.29 起监控模式。
+
+##### [NP60] NVIDIA nccl-tests
+
+- URL：https://github.com/NVIDIA/nccl-tests
+- 等级：A4
+- 支持：集合通信性能测试、`algbw`/`busbw` 输出和多进程启动方式。
+
+##### [NP61] NCCL User Guide：Communicator Creation and Error Handling
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html
+- 等级：A1
+- 支持：communicator 生命周期、异步错误、abort/finalize 及多 communicator 注意事项。
+
+##### [NP62] NCCL User Guide：Quality of Service
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html#quality-of-service
+- 等级：A1
+- 支持：traffic class、QoS 与 communicator 配置边界。
+
+##### [NP63] NCCL User Guide：GPU Troubleshooting
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html
+- 等级：A1
+- 支持：本机 P2P、GPUDirect RDMA、DMA-BUF、ACS/ATS 与 `/sys` 拓扑发现。
+
+##### [NP64] NCCL API Reference
+
+- URL：https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api.html
+- 等级：A1
+- 支持：NCCL API、数据类型、操作符、group semantics 和错误码。
 
 
 ### NVIDIA DGX Spark 软件栈、开发运维与工作流：来源台账

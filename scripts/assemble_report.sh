@@ -6,6 +6,7 @@ source_parts=(
   "research/sources-editorial.md"
   "research/sources-hardware.md"
   "research/sources-hardware-extended.md"
+  "research/sources-nvidia-platform.md"
   "research/sources-software.md"
   "research/sources-software-extended.md"
   "research/sources-ecosystem.md"
@@ -16,6 +17,13 @@ parts=(
   "research/editorial.md"
   "research/hardware.md"
   "research/hardware-validation-fieldbook.md"
+  "research/nvidia-gpu-architecture-evolution.md"
+  "research/nvidia-gpu-specifications-reference.md"
+  "research/nvidia-memory-systems.md"
+  "research/nvidia-server-rack-systems.md"
+  "research/nvidia-pcie-nvlink-cxl-data-path.md"
+  "research/nvidia-rdma-infiniband-roce.md"
+  "research/nvidia-nccl-end-to-end.md"
   "research/software.md"
   "research/software-reference-workflows.md"
   "research/ecosystem.md"
@@ -57,13 +65,16 @@ done
   printf '\n## 总导航\n\n'
   printf '1. 第一编：如何正确理解 DGX Spark\n'
   printf '2. 硬件、系统架构与性能边界\n'
-  printf '3. 软件栈、开发运维与工作流\n'
-  printf '4. 生态、市场、竞品、合作伙伴与应用场景\n'
-  printf '5. 第三方基准、性能争议与实测方法审计\n'
-  printf '6. 部署、运维、安全与可靠性\n'
-  printf '7. 典型场景蓝图与决策案例\n'
-  printf '8. 计算方法、基准规范、术语与问答\n'
-  printf '9. 全部参考来源与证据账本\n'
+  printf '3. NVIDIA GPU 架构演进与代表规格\n'
+  printf '4. GPU 内存、服务器机柜与端到端互连\n'
+  printf '5. RDMA、InfiniBand、RoCE 与 NCCL\n'
+  printf '6. 软件栈、开发运维与工作流\n'
+  printf '7. 生态、市场、竞品、合作伙伴与应用场景\n'
+  printf '8. 第三方基准、性能争议与实测方法审计\n'
+  printf '9. 部署、运维、安全与可靠性\n'
+  printf '10. 典型场景蓝图与决策案例\n'
+  printf '11. 计算方法、基准规范、术语与问答\n'
+  printf '12. 全部参考来源与证据账本\n'
   for part in "${parts[@]}"; do
     printf '\n\n---\n\n'
     sed -E 's/^(#{1,5}) /#\1 /' "$part"

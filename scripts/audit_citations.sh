@@ -8,6 +8,13 @@ content_files=(
   research/editorial.md
   research/hardware.md
   research/hardware-validation-fieldbook.md
+  research/nvidia-gpu-architecture-evolution.md
+  research/nvidia-gpu-specifications-reference.md
+  research/nvidia-memory-systems.md
+  research/nvidia-server-rack-systems.md
+  research/nvidia-pcie-nvlink-cxl-data-path.md
+  research/nvidia-rdma-infiniband-roce.md
+  research/nvidia-nccl-end-to-end.md
   research/software.md
   research/software-reference-workflows.md
   research/ecosystem.md
@@ -22,6 +29,7 @@ source_files=(
   research/sources-editorial.md
   research/sources-hardware.md
   research/sources-hardware-extended.md
+  research/sources-nvidia-platform.md
   research/sources-software.md
   research/sources-software-extended.md
   research/sources-ecosystem.md
